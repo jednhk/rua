@@ -3,6 +3,7 @@ import { BotIcon, SunIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button.js";
 import { Card } from "@/components/ui/card.js";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field.js";
 import { Input } from "@/components/ui/input.js";
 import {
   NativeSelect,
@@ -21,12 +22,14 @@ const motionFields = [
 
 export function SettingsPage({
   preferences,
+  focusOnMount,
   update,
   arms,
   agent,
   section,
 }: {
   preferences: ViewerPreferences;
+  focusOnMount: boolean;
   update: (next: ViewerPreferences) => void;
   arms: ArmState[] | null;
   agent: ReturnType<typeof useAgentRun>;
@@ -36,15 +39,18 @@ export function SettingsPage({
   const { status, connectionError } = agent;
   const [motionLimitsSaved, setMotionLimitsSaved] = useState(false);
   useEffect(() => {
+    if (!focusOnMount) return;
     const heading = document.getElementById(
       section?.startsWith("key-")
         ? section
         : section === "agent"
           ? "settings-agent"
-          : "settings-heading",
+          : section === "recording"
+            ? "settings-recording"
+            : "settings-heading",
     );
     heading?.focus();
-  }, [section]);
+  }, [section, focusOnMount]);
   return (
     <main className="settings-page">
       <header>
@@ -57,8 +63,8 @@ export function SettingsPage({
         <h2>
           <SunIcon aria-hidden="true" /> Appearance
         </h2>
-        <label htmlFor="appearance-theme">
-          Theme
+        <Field>
+          <FieldLabel htmlFor="appearance-theme">Theme</FieldLabel>
           <NativeSelect
             id="appearance-theme"
             value={preferences.theme}
@@ -72,7 +78,7 @@ export function SettingsPage({
             <NativeSelectOption value="light">Light</NativeSelectOption>
             <NativeSelectOption value="dark">Dark</NativeSelectOption>
           </NativeSelect>
-        </label>
+        </Field>
       </Card>
       <Card className="my-4 gap-2 p-5">
         <h2>
@@ -128,8 +134,8 @@ export function SettingsPage({
             <fieldset className="grid gap-2">
               <legend className="sr-only">Per-move caps</legend>
               {motionFields.map(([name, label]) => (
-                <label key={name} className="grid gap-1" htmlFor={name}>
-                  {label}
+                <Field key={name} className="gap-1">
+                  <FieldLabel htmlFor={name}>{label}</FieldLabel>
                   <Input
                     id={name}
                     name={name}
@@ -143,7 +149,7 @@ export function SettingsPage({
                       setMotionLimitsSaved(false);
                     }}
                   />
-                </label>
+                </Field>
               ))}
             </fieldset>
             <Button type="submit" variant="outline" className="w-fit">
@@ -154,6 +160,27 @@ export function SettingsPage({
             </p>
           </form>
         </details>
+      </Card>
+      <Card className="my-4 gap-2 p-5">
+        <h2 id="settings-recording" tabIndex={-1}>
+          Recording
+        </h2>
+        <label className="setting-switch" htmlFor="record-with-control">
+          <span>Auto-record when control starts</span>
+          <Switch
+            id="record-with-control"
+            checked={preferences.recordWithControl}
+            aria-describedby="auto-record-description"
+            onCheckedChange={(checked) =>
+              update({ ...preferences, recordWithControl: checked })
+            }
+          />
+        </label>
+        <p id="auto-record-description">
+          When recording is available, it starts when you run a task or enable
+          the arm in Manual. A completed task stops the recording; if you stop
+          the run early or use Manual, stop the recording yourself.
+        </p>
       </Card>
       <Card className="my-4 gap-2 p-5">
         <h2>Robot view and camera labels</h2>
@@ -213,7 +240,7 @@ export function SettingsPage({
           if (available)
             return (
               <p key={provider} id={id} tabIndex={-1}>
-                {label} · Set in viewer environment
+                {label} · Was set in viewer environment
               </p>
             );
           function save(value: string) {
@@ -244,19 +271,23 @@ export function SettingsPage({
                   form.reset();
               }}
             >
-              <label htmlFor={id}>{label} API key</label>
-              <Input
-                type="password"
-                id={id}
-                name="apiKey"
-                required
-                pattern=".*\S.*"
-                autoCapitalize="none"
-                spellCheck={false}
-              />
-              <p role="status">
-                {saved ? "Saved in this browser" : "No key set"}
-              </p>
+              <Field>
+                <FieldLabel htmlFor={id}>{label} API key</FieldLabel>
+                <Input
+                  type="password"
+                  id={id}
+                  name="apiKey"
+                  aria-describedby={`${id}-status`}
+                  placeholder={saved ? "••••••••" : undefined}
+                  required
+                  pattern=".*\S.*"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                <FieldDescription id={`${id}-status`} role="status">
+                  {saved ? "Saved in this browser" : "No key set"}
+                </FieldDescription>
+              </Field>
               <div>
                 <Button type="submit">
                   {saved ? "Replace key" : "Save in this browser"}

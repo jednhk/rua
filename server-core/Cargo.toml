@@ -1,6 +1,6 @@
 [package]
 name = "hebbian-rua-core"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Hebbian Robotics"]
@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 tracing.workspace = true
 hebbian-robot-geometry = { path = "../robot-geometry" }
-hebbian-so101 = { git = "https://github.com/Hebbian-Robotics/so101", rev = "a7478478939af31cedfc3eccf13ec3be46da6e28", features = ["schema"] }
+hebbian-so101 = { git = "https://github.com/Hebbian-Robotics/so101", rev = "ffa84f2de4f1b079972a3f8663c61d33f87bc4ff", features = ["schema"] }
 hebbian-contracts = { package = "hebbian-rua-contracts", path = "../contracts" }
 anyhow = "1.0.105"
 async-compression = { version = "0.4.52", features = ["tokio", "gzip"] }
@@ -23,7 +23,7 @@ nalgebra = "0.35.0"
 # The experimental policy loads its ONNX runtime only when selected. Ordinary
 # servers do not need the runtime or its platform-specific native libraries.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-31"] }
-rsruckig = "3.1.3"
+rsruckig = "3.2.0"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 # WHY: Motion targets must retain their exact joint-limit values across JSON boundaries.

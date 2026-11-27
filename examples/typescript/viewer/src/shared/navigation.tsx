@@ -10,6 +10,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Alert } from "@/components/ui/alert.js";
 import { Badge } from "@/components/ui/badge.js";
 import { Button } from "@/components/ui/button.js";
+import { Tooltip } from "@/components/ui/tooltip.js";
 import { errorMessage } from "../errors.js";
 import { armControl } from "../manual-lease.js";
 import { useStationState } from "../use-station-state.js";
@@ -68,6 +69,7 @@ type ViewerShellProps = {
   onStop?: () => void;
   navigationLinks?: readonly ViewerNavigationLink[];
   statusIndicator?: ReactNode;
+  armControls?: (stopControl: ReactNode, stopFeedback: ReactNode) => ReactNode;
   children: ReactNode;
 };
 
@@ -76,6 +78,7 @@ export function ViewerShell({
   onStop,
   navigationLinks = workspaceNavigationLinks,
   statusIndicator,
+  armControls,
   children,
 }: ViewerShellProps) {
   return (
@@ -86,6 +89,7 @@ export function ViewerShell({
           onStop={onStop}
           navigationLinks={navigationLinks}
           statusIndicator={statusIndicator}
+          armControls={armControls}
         />
         <div className="viewer-content flex min-w-0 flex-1 flex-col">
           <div className="flex-1">{children}</div>
@@ -101,11 +105,58 @@ function ViewerNavigation({
   onStop,
   navigationLinks,
   statusIndicator,
-}: Pick<ViewerShellProps, "current" | "onStop" | "statusIndicator"> & {
+  armControls,
+}: Pick<
+  ViewerShellProps,
+  "current" | "onStop" | "statusIndicator" | "armControls"
+> & {
   navigationLinks: readonly ViewerNavigationLink[];
 }) {
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const sidebarToggle = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    let highlightTimeout: number | undefined;
+    let highlightedButton: HTMLElement | null = null;
+    function revealArmControls(event: MouseEvent) {
+      if (!(event.target instanceof Element)) return;
+      const link = event.target.closest('a[href="#enable-arm"]');
+      if (!link) return;
+      event.preventDefault();
+      setSidebarExpanded(true);
+      requestAnimationFrame(() => {
+        const enableButton = document.getElementById("enable-arm");
+        if (!enableButton) return;
+        highlightedButton?.removeAttribute("data-highlighted");
+        window.clearTimeout(highlightTimeout);
+        highlightedButton = enableButton;
+        enableButton.setAttribute("data-highlighted", "");
+        for (const container of [
+          enableButton.closest(".viewer-arm-controls"),
+          enableButton.closest(".viewer-navigation"),
+        ]) {
+          if (!(container instanceof HTMLElement)) continue;
+          const buttonBounds = enableButton.getBoundingClientRect();
+          const containerBounds = container.getBoundingClientRect();
+          if (buttonBounds.top < containerBounds.top + 8) {
+            container.scrollTop += buttonBounds.top - containerBounds.top - 8;
+          } else if (buttonBounds.bottom > containerBounds.bottom - 8) {
+            container.scrollTop +=
+              buttonBounds.bottom - containerBounds.bottom + 8;
+          }
+        }
+        enableButton.focus({ preventScroll: true });
+        highlightTimeout = window.setTimeout(() => {
+          enableButton.removeAttribute("data-highlighted");
+        }, 4000);
+      });
+    }
+    document.addEventListener("click", revealArmControls);
+    return () => {
+      document.removeEventListener("click", revealArmControls);
+      window.clearTimeout(highlightTimeout);
+      highlightedButton?.removeAttribute("data-highlighted");
+    };
+  }, []);
   useEffect(() => {
     function handleSidebarShortcut(event: KeyboardEvent) {
       if (
@@ -154,6 +205,24 @@ function ViewerNavigation({
     setStopMessage(failures.length ? failures.join(" · ") : "Stop requested.");
   }
   const stopDisabled = stopPending || !connected || !stationState?.arms.length;
+  const stopControl = (
+    <Tooltip
+      text="Stop all connected arms"
+      disabled={stopDisabled}
+      className="viewer-stop-tooltip"
+    >
+      <Button
+        variant="stop"
+        aria-label="Stop arms"
+        className="viewer-stop-button"
+        disabled={stopDisabled}
+        onClick={() => void stopArms()}
+      >
+        <SquareIcon aria-hidden="true" className="fill-current" />
+        <span className="viewer-nav-label">Stop arms</span>
+      </Button>
+    </Tooltip>
+  );
   return (
     <header
       className="viewer-navigation"
@@ -220,19 +289,33 @@ function ViewerNavigation({
           </Badge>
         </div>
         {statusIndicator}
-        <Button
-          variant="stop"
-          aria-label="Stop arms"
-          title="Stop arms"
-          className="viewer-stop-button"
-          disabled={stopDisabled}
-          onClick={() => void stopArms()}
-        >
-          <SquareIcon aria-hidden="true" className="fill-current" />
-          <span className="viewer-nav-label">Stop arms</span>
-        </Button>
+        {armControls && (
+          <>
+            <div className="viewer-arm-controls" hidden={!sidebarExpanded}>
+              {armControls(
+                stopControl,
+                <StopFeedback message={stopMessage} failed={stopFailed} />,
+              )}
+            </div>
+            {!sidebarExpanded && (
+              <Button
+                type="button"
+                variant="outline"
+                className="viewer-arm-expand"
+                aria-label="Expand arm controls"
+                title="Expand arm controls"
+                onClick={() => setSidebarExpanded(true)}
+              >
+                <span aria-hidden="true">Arm</span>
+              </Button>
+            )}
+          </>
+        )}
+        {(!armControls || !sidebarExpanded) && stopControl}
       </div>
-      <StopFeedback message={stopMessage} failed={stopFailed} />
+      {(!armControls || !sidebarExpanded) && (
+        <StopFeedback message={stopMessage} failed={stopFailed} floating />
+      )}
     </header>
   );
 }
@@ -240,12 +323,17 @@ function ViewerNavigation({
 function StopFeedback({
   message,
   failed,
+  floating = false,
 }: {
   message: string;
   failed: boolean;
+  floating?: boolean;
 }) {
   return (
-    <div className="viewer-stop-feedback" role="status">
+    <div
+      className={floating ? "viewer-stop-feedback" : "arm-stop-feedback"}
+      role="status"
+    >
       {message && (
         <Alert
           role="presentation"
