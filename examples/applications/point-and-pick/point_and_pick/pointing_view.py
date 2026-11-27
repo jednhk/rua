@@ -74,14 +74,23 @@ class PointingTracker:
     def __init__(
         self,
         calibration: WristCameraCalibration,
-        kinematics: ArmKinematics,
-        history: StateHistory,
+        kinematics: ArmKinematics | None,
+        history: StateHistory | None,
         detector: HandDetector,
         table_height_m: float = 0.0,
+        fixed_world_from_camera: np.ndarray | None = None,
     ) -> None:
+        """Pass `kinematics` and `history` for the wrist camera, whose pose comes
+        from the arm; or `fixed_world_from_camera` for a camera that never moves
+        (a laptop camera, with the world frame at the camera)."""
+        if fixed_world_from_camera is None and (kinematics is None or history is None):
+            raise ValueError(
+                "Give the arm's kinematics and history, or a fixed camera pose"
+            )
         self.calibration = calibration
         self.kinematics = kinematics
         self.history = history
+        self.fixed_world_from_camera = fixed_world_from_camera
         self.detector = detector
         self.table_height_m = table_height_m
         self.lock = PointingLock()
@@ -89,17 +98,9 @@ class PointingTracker:
         self.classifier = PointingClassifier()
 
     def process(self, image: NDArray[np.uint8], captured: float) -> PointingFrame:
-        if self.history.failure is not None:
-            raise RuntimeError("Lost the arm's joint history") from self.history.failure
         self.calibration.check_image_size(image)
-        joints = self.history.joints_at(captured)
+        joints, world_from_camera = self._camera_pose(captured)
         hand = self.detector.find(image, captured)
-        world_from_camera = (
-            None
-            if joints is None
-            else self.kinematics.world_from_tool(joints)
-            @ self.calibration.tool_from_camera
-        )
         ray = target = None
         pointing, scores = self.classifier.update(hand)
         if hand is None:
@@ -128,6 +129,22 @@ class PointingTracker:
             scores if hand is not None else "",
         )
 
+    def _camera_pose(
+        self, captured: float
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """(arm joints, world_from_camera) when the frame was captured."""
+        if self.fixed_world_from_camera is not None:
+            return None, self.fixed_world_from_camera
+        if self.history.failure is not None:
+            raise RuntimeError("Lost the arm's joint history") from self.history.failure
+        joints = self.history.joints_at(captured)
+        if joints is None:
+            return None, None
+        pose = (
+            self.kinematics.world_from_tool(joints) @ self.calibration.tool_from_camera
+        )
+        return joints, pose
+
     def annotate(self, image: NDArray[np.uint8], frame: PointingFrame) -> None:
         if frame.hand is not None:
             draw_hand(image, frame.hand)
@@ -145,10 +162,32 @@ class PointingTracker:
     ) -> NDArray[np.uint8]:
         tool = (
             self.kinematics.world_from_tool(frame.joints)[:3, 3]
-            if frame.joints is not None
+            if frame.joints is not None and self.kinematics is not None
             else None
         )
         return table_map(tool, frame.world_from_camera, frame.ray, frame.target, locked)
+
+
+def ray_pixels(
+    calibration: WristCameraCalibration,
+    world_from_camera: np.ndarray,
+    ray: Ray,
+    end: np.ndarray,
+    samples: int = 40,
+) -> NDArray[np.float64]:
+    """The ray from its origin to `end`, as image points in order (Nx2).
+
+    Points behind or almost at the camera are left out; the rest may lie
+    outside the image or, near the camera plane, be very large.
+    """
+    camera_from_world = invert(world_from_camera)
+    steps = np.linspace(0.0, np.linalg.norm(end - ray.origin), samples)
+    points = ray.origin + steps[:, None] * ray.direction
+    depths = (camera_from_world[:3, :3] @ points.T).T[:, 2] + camera_from_world[2, 3]
+    points = points[depths > 0.02]
+    if len(points) == 0:
+        return np.zeros((0, 2))
+    return project_points(calibration.intrinsics, camera_from_world, points)
 
 
 def draw_ray(
@@ -159,14 +198,9 @@ def draw_ray(
     target: np.ndarray,
 ) -> None:
     """Draw the visible part of the ray, from fingertip towards the table point."""
-    camera_from_world = invert(world_from_camera)
-    steps = np.linspace(0.0, np.linalg.norm(target - ray.origin), 40)
-    points = ray.origin + steps[:, None] * ray.direction
-    depths = (camera_from_world[:3, :3] @ points.T).T[:, 2] + camera_from_world[2, 3]
-    points = points[depths > 0.02]
-    if len(points) < 2:
+    pixels = ray_pixels(calibration, world_from_camera, ray, target)
+    if len(pixels) < 2:
         return
-    pixels = project_points(calibration.intrinsics, camera_from_world, points)
     height, width = image.shape[:2]
     coordinate_limits = np.iinfo(np.int32)
     for start, end in itertools.pairwise(pixels):

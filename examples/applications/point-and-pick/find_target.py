@@ -5,8 +5,8 @@
 2. Point at something. The camera follows your hand meanwhile (pan and wrist
    flex only), keeping it above the gripper fingers. The pointing line can go
    in any direction: it doesn't have to meet the table.
-3. With high detection and tracking confidence, hold the line steady for
-   1.5 seconds. It locks, following stops, and the search starts automatically.
+3. Hold the line steady for 1.5 seconds (hand landmarks are smoothed
+   over time). It locks, following stops, and the search starts automatically.
 4. First the wrist camera pivots upward by 15 degrees. The arm then looks
    along the line: it stays where it is and turns the camera
    (pan and wrist flex) through up to six stops from just past your fingertip
@@ -51,8 +51,8 @@ from point_and_pick.line_sweep import (
     plan_sweep,
 )
 from point_and_pick.object_finder import LineAnswer, ObjectFinder, Provider
-from point_and_pick.pointing import Ray, pointing_check
-from point_and_pick.pointing_lock import RAY_ANGLE_LIMIT_DEG, RAY_ORIGIN_LIMIT_M
+from point_and_pick.pointing import Ray
+from point_and_pick.pointing_lock import SteadyLineLock
 from point_and_pick.pointing_view import (
     PointingTracker,
     draw_ray,
@@ -70,9 +70,6 @@ from hebbian_rua.client.station_client import Lease
 CAMERA_WINDOW = "find target: camera"
 MAP_WINDOW = "find target: table from above"
 RUNS_DIRECTORY = Path(__file__).resolve().parent / "runs"
-HAND_CONFIDENCE = 0.85
-STABLE_SECONDS = 1.5
-MAX_FRAME_GAP_SECONDS = 0.5
 SETTLE_SECONDS = 0.3
 
 command_line = App(help=__doc__, version_flags=())
@@ -146,7 +143,7 @@ async def main(
 ) -> None:
     load_environment()
     calibration = WristCameraCalibration.load(CALIBRATION_FILE)
-    detector = HandDetector(min_confidence=HAND_CONFIDENCE)
+    detector = HandDetector()
     finder = ObjectFinder(provider, model)
     settings = Settings(
         camera=camera,
@@ -196,9 +193,13 @@ async def _dry_run(
         return
     _print_line(ray)
     current = np.asarray((await station.arm(arm).state()).measured_joints)
-    raised = upward_camera_pivot(calibration, tracker.kinematics, current)
-    print("Before the sweep: pivot the wrist camera upward by 15 deg.")
-    stops = await _plan_stops(station, arm, tracker, calibration, ray, raised)
+    try:
+        start = upward_camera_pivot(calibration, tracker.kinematics, current)
+        print("Before the sweep: pivot the wrist camera upward by 15 deg.")
+    except ValueError as reason:
+        start = current
+        print(f"Skipping the upward pivot: {reason}")
+    stops = await _plan_stops(station, arm, tracker, calibration, ray, start)
     _print_stops(stops)
 
 
@@ -268,12 +269,8 @@ async def _one_search(
     hand_pose = list((await station.arm(arm).state()).measured_joints)
     _print_line(ray)
 
-    raised = upward_camera_pivot(calibration, tracker.kinematics, np.asarray(hand_pose))
-    if not await _move(
-        lease, arm, raised.tolist(), settings, "pivot camera upward by 15 deg"
-    ):
-        raise StreamEnded("The upward camera pivot did not complete as requested")
-    await _settled_frame(station, settings.camera, history)
+    if await _pivot_camera_up(lease, arm, calibration, tracker, hand_pose, settings):
+        await _settled_frame(station, settings.camera, history)
     stops = await _plan_stops(station, arm, tracker, calibration, ray)
     _print_stops(stops)
     if stops:
@@ -294,6 +291,34 @@ async def _one_search(
 
     # Straight back to where the hand was last seen, ready for the next point.
     await _move(lease, arm, hand_pose, settings, "back to where it last saw your hand")
+
+
+async def _pivot_camera_up(
+    lease: Lease,
+    arm: str,
+    calibration: WristCameraCalibration,
+    tracker: PointingTracker,
+    hand_pose: list[float],
+    settings: Settings,
+) -> bool:
+    """Tilt the camera up 15 degrees before the sweep; skip it if it can't be done.
+
+    A refused or incomplete pivot (wrist flex at its limit, a self-collision
+    check) is not a reason to abandon the search: the sweep re-aims every stop.
+    """
+    try:
+        raised = upward_camera_pivot(
+            calibration, tracker.kinematics, np.asarray(hand_pose)
+        )
+    except ValueError as reason:
+        print(f"Skipping the upward pivot: {reason}")
+        return False
+    if not await _move(
+        lease, arm, raised.tolist(), settings, "pivot camera upward by 15 deg"
+    ):
+        print("Skipping the upward pivot; sweeping from here.")
+        return False
+    return True
 
 
 async def _plan_stops(
@@ -333,48 +358,29 @@ async def _lock_line(
     follower: HandFollower | None,
 ) -> Ray:
     tracker.ray_lock.reset()
-    stable_since: float | None = None
-    stable_ray: Ray | None = None
-    previous_capture: float | None = None
+    steady = SteadyLineLock()
     async for image, captured in new_frames(station, camera):
-        if previous_capture is not None and (
-            captured - previous_capture > MAX_FRAME_GAP_SECONDS
-        ):
-            tracker.ray_lock.reset()
-            stable_since = stable_ray = None
-        previous_capture = captured
         frame = tracker.process(image, captured)
         if follower is not None:
             if follower.stopped_reason is not None:
                 raise StreamEnded(follower.stopped_reason)
             if frame.hand is not None and frame.joints is not None:
                 follower.follow(frame.hand, frame.joints, captured)
-        candidate = frame.locked_ray
-        if frame.hand is None or not pointing_check(frame.hand)[0]:
-            tracker.ray_lock.reset()
-            candidate = None
-        if candidate is None:
-            stable_since = stable_ray = None
-        elif stable_ray is None or (
-            np.linalg.norm(candidate.origin - stable_ray.origin) > RAY_ORIGIN_LIMIT_M
-            or np.degrees(
-                np.arccos(np.clip(candidate.direction @ stable_ray.direction, -1, 1))
-            )
-            > RAY_ANGLE_LIMIT_DEG
-        ):
-            stable_since, stable_ray = captured, candidate
-        held = 0.0 if stable_since is None else captured - stable_since
+        # locked_ray is only set while the hysteresis classifier says pointing.
+        line = steady.update(frame.locked_ray, captured)
         tracker.annotate(image, frame)
         status = "pointing" if frame.ray is not None else frame.status
         put_status(
-            image, f"{status}   steady: {held:.1f}/{STABLE_SECONDS:.1f} s   Q: finish"
+            image,
+            f"{status}   steady: {steady.held_seconds(captured):.1f}/"
+            f"{steady.steady_seconds:.1f} s   Q: finish",
         )
         cv2.imshow(CAMERA_WINDOW, image)
         cv2.imshow(MAP_WINDOW, tracker.table_map(frame, None))
         if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
             raise Cancelled
-        if candidate is not None and held >= STABLE_SECONDS:
-            return candidate
+        if line is not None:
+            return line
     raise Cancelled
 
 

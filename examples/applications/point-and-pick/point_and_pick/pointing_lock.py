@@ -93,3 +93,54 @@ class RayLock:
     def reset(self) -> None:
         self._origins.clear()
         self._directions.clear()
+
+
+STEADY_SECONDS = 1.5
+MAX_FRAME_GAP_SECONDS = 0.5
+
+
+@dataclass
+class SteadyLineLock:
+    """Accept a pointing line once it has held still for `steady_seconds`.
+
+    Feed it each frame's `locked_ray` from the pointing tracker. That ray is
+    only set while the tracker's hysteresis classifier says the hand is
+    pointing, so one noisy frame doesn't restart the clock; a changed line, a
+    lost hand or a gap in the frames does.
+    """
+
+    steady_seconds: float = STEADY_SECONDS
+    max_frame_gap_s: float = MAX_FRAME_GAP_SECONDS
+    origin_limit_m: float = RAY_ORIGIN_LIMIT_M
+    angle_limit_deg: float = RAY_ANGLE_LIMIT_DEG
+    _since: float | None = None
+    _ray: Ray | None = None
+    _last_frame: float | None = None
+
+    def update(self, ray: Ray | None, captured: float) -> Ray | None:
+        """Returns the line once it has been steady long enough, else None."""
+        if (
+            self._last_frame is not None
+            and captured - self._last_frame > self.max_frame_gap_s
+        ):
+            self.reset()
+        self._last_frame = captured
+        if ray is None:
+            self._since = self._ray = None
+            return None
+        if self._ray is None or not self._same_line(ray, self._ray):
+            self._since, self._ray = captured, ray
+        return ray if captured - self._since >= self.steady_seconds else None
+
+    def held_seconds(self, now: float) -> float:
+        return 0.0 if self._since is None else max(0.0, now - self._since)
+
+    def reset(self) -> None:
+        self._since = self._ray = self._last_frame = None
+
+    def _same_line(self, a: Ray, b: Ray) -> bool:
+        angle = np.degrees(np.arccos(np.clip(a.direction @ b.direction, -1.0, 1.0)))
+        return (
+            np.linalg.norm(a.origin - b.origin) <= self.origin_limit_m
+            and angle <= self.angle_limit_deg
+        )

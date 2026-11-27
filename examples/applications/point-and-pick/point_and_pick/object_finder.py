@@ -18,7 +18,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 type Provider = Literal["openai", "gemini"]
-DEFAULT_MODELS: dict[str, str] = {"openai": "gpt-5.4-mini", "gemini": "gemini-4-argon"}
+# gpt-6-luna: on a real laptop-camera frame its box overlapped the object by
+# 0.97-0.98 (intersection over union) in about 3 s. gpt-5.4-mini named the right
+# object but its box overlapped only 0.16, which is too loose to grasp from.
+DEFAULT_MODELS: dict[str, str] = {"openai": "gpt-6-luna", "gemini": "gemini-4-argon"}
 
 INSTRUCTIONS = """\
 You see an image from a camera on a robot arm's wrist, looking down at a table.
@@ -117,6 +120,161 @@ def encode_jpeg(image_bgr: NDArray[np.uint8]) -> bytes:
     return jpeg.tobytes()
 
 
+SCENE_INSTRUCTIONS = """\
+List every distinct physical object in this image that a small robot gripper could
+pick up from a table or desk: things like a phone, mouse, cup, bottle, pen,
+stapler, box or toy. Ignore people and hands, furniture, walls, screens, cables,
+and anything too big or fixed in place. Give each object a short specific label
+that tells it apart from the others (for example "white computer mouse", "black
+water bottle"). If two objects are the same kind, add a distinguishing word.
+
+Also judge, from the image and the context given (earlier notes on what the
+person was doing, and recent events), what the person is most likely doing now
+and what they may want or do next. Be specific and grounded in what you see;
+say "no person in view" or "unclear" rather than invent.
+
+Answer in JSON with:
+- "objects": a list of {label, box_2d}, where box_2d is [ymin, xmin, ymax, xmax]
+  of a tight box, each normalized to 0-1000 of the image height or width. An
+  empty list if there are none.
+- "activity": one short sentence on what the person is most likely doing.
+- "likely_next": one short sentence on what they may want or do next, naming
+  objects from the list where it fits ("" if there is no clear guess).
+"""
+
+SCENE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "objects": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "box_2d": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["label", "box_2d"],
+                "additionalProperties": False,
+            },
+        },
+        "activity": {"type": "string"},
+        "likely_next": {"type": "string"},
+    },
+    "required": ["objects", "activity", "likely_next"],
+    "additionalProperties": False,
+}
+
+QUESTION_INSTRUCTIONS = """\
+You answer questions about objects on a table near a robot, using only the facts
+given. Facts list each item's number, label and direction from the camera,
+relations between items, what the person seems to be doing, and recent events. Directions are reliable; distances are not given, so
+never claim one item is nearer or further unless the facts say so. Answer in one
+or two short sentences and name items by number and label. If the facts don't
+answer the question, say so.
+"""
+
+
+@dataclass(frozen=True)
+class SceneAnswer:
+    objects: list[FoundObject]
+    activity: str
+    """What the person is most likely doing."""
+    likely_next: str
+    """What they may want or do next."""
+    seconds: float
+    raw: str
+
+
+HAND_INTENT_INSTRUCTIONS = """\
+A person is holding a hand out, steady, towards a robot arm that can pick up
+and place objects on the table. You get a close-up of the hand, the full camera
+view, and facts about the table: each remembered item's number, label and
+direction, items that may have moved, what the person seems to be doing and
+may want next, and recent events (what they pointed at or asked about).
+
+Pay close attention to the hand's shape: it tells you what kind of object the
+person expects. An open palm facing up can only take something small or flat
+that rests on it, never something big. A cylinder grip (fingers curved round a
+gap, thumb opposite) is shaped for a cylindrical object about that wide: a
+bottle, cup, can or marker. A pinch is shaped for something small and thin: a
+pen, key or coin. A closed fist usually isn't asking for anything. Judge the
+shape and size yourself from the close-up; these are only examples.
+
+Decide what the hand is doing and what the robot should do:
+- hand_state: "empty_open_palm" (open hand, nothing in it), "holding_object"
+  (fingers round an object), "object_on_palm" (an object resting on an open
+  hand), or "unclear".
+- held_object: a short label for the object in or on the hand ("" if none).
+- action: "give" if the person wants something handed to them (an empty open
+  palm held out), "take" if they are offering an object to the robot, "none"
+  if it isn't clear the person wants anything.
+- expected_object: the kind and size of object the hand is shaped for, in a few
+  words ("small flat item", "cylinder about 6 cm across", "thin item like a
+  pen"); "" if the hand isn't shaped for anything.
+- item_number: for "give", the remembered item they most likely want. It must
+  fit the hand's shape and size. Among those, prefer one they just pointed at
+  or asked about, then one that fits what they are doing or may want next.
+  -1 if no remembered item fits the hand.
+- place: for "take", where to put the object. If it matches a remembered item
+  that may have moved, say "back where item N was". Otherwise describe a spot
+  relative to remembered items, such as "right of item 2". "" otherwise.
+- reason: one short sentence.
+Be conservative: prefer "none" and "unclear" over guessing.
+"""
+
+HAND_INTENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "hand_state": {
+            "type": "string",
+            "enum": ["empty_open_palm", "holding_object", "object_on_palm", "unclear"],
+        },
+        "held_object": {"type": "string"},
+        "expected_object": {"type": "string"},
+        "action": {"type": "string", "enum": ["give", "take", "none"]},
+        "item_number": {"type": "integer"},
+        "place": {"type": "string"},
+        "reason": {"type": "string"},
+    },
+    "required": [
+        "hand_state",
+        "held_object",
+        "expected_object",
+        "action",
+        "item_number",
+        "place",
+        "reason",
+    ],
+    "additionalProperties": False,
+}
+
+
+@dataclass(frozen=True)
+class HandIntent:
+    hand_state: str
+    held_object: str
+    expected_object: str
+    """What kind and size of object the hand is shaped for."""
+    action: str
+    """"give", "take" or "none"."""
+    item_number: int
+    place: str
+    reason: str
+    seconds: float
+
+    def summary(self) -> str:
+        if self.action == "give":
+            shaped = (
+                f" (hand shaped for: {self.expected_object})"
+                if self.expected_object
+                else ""
+            )
+            return f"GIVE item {self.item_number}{shaped}: {self.reason}"
+        if self.action == "take":
+            return f"TAKE {self.held_object} -> {self.place}: {self.reason}"
+        return f"no action ({self.hand_state}): {self.reason}"
+
+
 class ObjectFinder:
     def __init__(self, provider: Provider, model: str | None = None) -> None:
         self.provider = provider
@@ -163,6 +321,102 @@ class ObjectFinder:
         height, width = images_bgr[index].shape[:2]
         found, reason = _parse_box(data, width, height)
         return LineAnswer(found, index, reason, seconds, raw)
+
+    async def list_objects(
+        self, image_bgr: NDArray[np.uint8], context: str = ""
+    ) -> SceneAnswer:
+        """Every pickable object in the image, each with a label and a box, plus
+        what the person is likely doing and may do next.
+
+        `context` (earlier activity notes, recent events) lets the model reason
+        about what has been happening, not just this one frame.
+        """
+        started = time.perf_counter()
+        instructions = SCENE_INSTRUCTIONS + (
+            f"\nContext:\n{context}" if context else ""
+        )
+        raw = await self._ask(
+            instructions,
+            [("List the objects and judge the activity.", encode_jpeg(image_bgr))],
+            SCENE_SCHEMA,
+            "scene_objects",
+        )
+        seconds = time.perf_counter() - started
+        height, width = image_bgr.shape[:2]
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {}
+        objects = []
+        for entry in data.get("objects", []):
+            found, _ = _parse_box(entry, width, height)
+            if found is not None and found.label.strip():
+                objects.append(found)
+        return SceneAnswer(
+            objects=objects,
+            activity=str(data.get("activity", "")).strip(),
+            likely_next=str(data.get("likely_next", "")).strip(),
+            seconds=seconds,
+            raw=raw,
+        )
+
+    async def answer_about_scene(self, question: str, facts: str) -> str:
+        """A short answer to `question` from the scene memory's `facts` (no image)."""
+        prompt = f"Facts:\n{facts}\n\nQuestion: {question}"
+        if self.provider == "openai":
+            from openai import AsyncOpenAI
+
+            async with AsyncOpenAI() as client:
+                response = await client.responses.create(
+                    model=self.model, instructions=QUESTION_INSTRUCTIONS, input=prompt
+                )
+            return response.output_text.strip()
+        from google import genai
+        from google.genai import types
+
+        async with genai.Client().aio as client:
+            response = await client.models.generate_content(
+                model=self.model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    system_instruction=QUESTION_INSTRUCTIONS
+                ),
+            )
+        return (response.text or "").strip()
+
+    async def decide_hand_intent(
+        self,
+        hand_crop: NDArray[np.uint8],
+        full_view: NDArray[np.uint8],
+        facts: str,
+    ) -> HandIntent:
+        """Whether a held-out hand wants something given or is offering something,
+        and what to give or where to put it, from the scene memory's facts."""
+        started = time.perf_counter()
+        raw = await self._ask(
+            HAND_INTENT_INSTRUCTIONS + "\nFacts:\n" + facts,
+            [
+                ("Close-up of the hand (enlarged):", encode_jpeg(_enlarged(hand_crop))),
+                ("Full camera view:", encode_jpeg(full_view)),
+            ],
+            HAND_INTENT_SCHEMA,
+            "hand_intent",
+        )
+        seconds = time.perf_counter() - started
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {}
+        return HandIntent(
+            hand_state=str(data.get("hand_state", "unclear")),
+            held_object=str(data.get("held_object", "")),
+            expected_object=str(data.get("expected_object", "")),
+            action=str(data.get("action", "none")),
+            item_number=int(data.get("item_number", -1)),
+            place=str(data.get("place", "")),
+            reason=str(data.get("reason", "the answer was not readable")),
+            seconds=seconds,
+        )
 
     async def _ask(
         self,
@@ -231,6 +485,18 @@ class ObjectFinder:
                 ),
             )
         return response.text or ""
+
+
+HAND_CLOSE_UP_MIN_PX = 640
+
+
+def _enlarged(crop: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Upscale a small hand crop so the fingers' shape is easier to judge."""
+    longest = max(crop.shape[:2])
+    if longest >= HAND_CLOSE_UP_MIN_PX:
+        return crop
+    scale = HAND_CLOSE_UP_MIN_PX / longest
+    return cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
 
 def _parse(

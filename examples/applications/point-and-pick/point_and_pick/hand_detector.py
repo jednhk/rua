@@ -13,11 +13,19 @@ import numpy as np
 from mediapipe.tasks.python import BaseOptions, vision
 from numpy.typing import NDArray
 
+from point_and_pick.landmark_filter import HandSmoother
+
 DEFAULT_MODEL = Path(__file__).resolve().parents[1] / "models/hand_landmarker.task"
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
     "hand_landmarker/float16/latest/hand_landmarker.task"
 )
+# Strict about finding a hand at all, lenient about keeping one it is tracking:
+# a high tracking threshold makes MediaPipe drop its frame-to-frame tracking and
+# re-detect from scratch, and every re-detection makes the landmarks jump.
+DETECTION_CONFIDENCE = 0.7
+PRESENCE_CONFIDENCE = 0.5
+TRACKING_CONFIDENCE = 0.5
 PALM_LANDMARKS = (0, 5, 9, 13, 17)
 SKELETON = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -45,8 +53,14 @@ class Hand:
 
 class HandDetector:
     def __init__(
-        self, model: Path = DEFAULT_MODEL, min_confidence: float = 0.5
+        self,
+        model: Path = DEFAULT_MODEL,
+        detection_confidence: float = DETECTION_CONFIDENCE,
+        presence_confidence: float = PRESENCE_CONFIDENCE,
+        tracking_confidence: float = TRACKING_CONFIDENCE,
+        smooth: bool = True,
     ) -> None:
+        """`smooth` runs the landmarks through One Euro filters (landmark_filter)."""
         if not model.is_file():
             raise FileNotFoundError(
                 f"Hand model not found at {model}. Download it with:\n"
@@ -56,12 +70,13 @@ class HandDetector:
             base_options=BaseOptions(model_asset_path=str(model)),
             running_mode=vision.RunningMode.VIDEO,
             num_hands=1,
-            min_hand_detection_confidence=min_confidence,
-            min_hand_presence_confidence=min_confidence,
-            min_tracking_confidence=min_confidence,
+            min_hand_detection_confidence=detection_confidence,
+            min_hand_presence_confidence=presence_confidence,
+            min_tracking_confidence=tracking_confidence,
         )
         self._landmarker = vision.HandLandmarker.create_from_options(options)
         self._last_timestamp_ms = -1
+        self._smoother = HandSmoother() if smooth else None
 
     def find(self, image_bgr: NDArray[np.uint8], timestamp_s: float) -> Hand | None:
         # VIDEO mode needs strictly increasing timestamps.
@@ -72,15 +87,19 @@ class HandDetector:
             mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), timestamp_ms
         )
         if not result.hand_landmarks:
+            if self._smoother is not None:
+                self._smoother.reset()
             return None
         height, width = image_bgr.shape[:2]
         landmarks = result.hand_landmarks[0]
         category = result.handedness[0][0]
+        pixels = np.array([[p.x * width, p.y * height] for p in landmarks])
+        metric = np.array([[p.x, p.y, p.z] for p in result.hand_world_landmarks[0]])
+        if self._smoother is not None:
+            pixels, metric = self._smoother.smooth(pixels, metric, timestamp_s)
         return Hand(
-            landmarks_px=np.array([[p.x * width, p.y * height] for p in landmarks]),
-            world_landmarks_m=np.array(
-                [[p.x, p.y, p.z] for p in result.hand_world_landmarks[0]]
-            ),
+            landmarks_px=pixels,
+            world_landmarks_m=metric,
             handedness=category.category_name,
             score=float(category.score),
         )

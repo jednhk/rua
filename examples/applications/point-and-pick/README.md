@@ -185,7 +185,7 @@ people don't point exactly along their finger, so expect a few centimetres per
 Point at an object. The arm sweeps its camera along your pointing line, and a
 vision model names the first object the line runs into. The line can go in any
 direction; it doesn't have to meet the table. Set `OPENAI_API_KEY` (default
-provider, `gpt-5.4-mini`) or `GEMINI_API_KEY` (`--provider gemini`,
+provider, `gpt-6-luna`) or `GEMINI_API_KEY` (`--provider gemini`,
 `gemini-4-argon`) in `.env`.
 
 Try a dry run first. It locks the line and plans the sweep without powering
@@ -247,6 +247,142 @@ However a run ends (finished, safety stop, error or Ctrl-C), the script says
 whether the arm is still powered and asks before turning torque off. Support
 the arm before you answer.
 
+## Without the robot: laptop camera
+
+To work on the vision side without the arm or wrist camera, run the pointing
+pipeline on the laptop's built-in camera:
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/laptop_pointing.py
+```
+
+Point at an object the laptop camera can see. It uses the same hand detector,
+gesture classifier, 3D pointing line and 1.5 s steady-line lock as
+`find_target.py`. Once the line locks, it is drawn on the frame and sent to the
+vision model, which boxes the first object the line runs into. Then, as step 4
+will on the robot, the object is re-found in the newest frame and its box is
+tracked live: green while held, orange while a frame's box is rejected, red and
+"LOST" once it can't be found. Lower your hand before the next one. Results are
+saved as `runs/laptop-*`.
+
+Every box the tracker reports is checked against the object's pivots: the
+origin (the object as the model boxed it, kept for the whole run) and up to
+four recent views from confident frames that look noticeably different
+(tilted, closer, further). A box must look like one of them: colour-histogram
+similarity of at least 0.6, which ignores rotation and size. On a real frame the
+object scored 0.90–0.95 (tilted or closer), the table 0.51 and the pointing hand
+0.30, so a tracker that latches onto a hand is rejected even when it reports
+high confidence. Boxes covering over 60% of the image, or changing size more
+than 2 times in one frame, are rejected too. There is no limit on total growth,
+since objects grow a lot as the gripper approaches. After 3 bad frames, every
+pivot searches near the last good box at 0.75, 1 and 1.33 times its size, and
+tracking restarts on the best match that also looks like the object. The
+object is reported lost after 45 bad frames (about 1.5 s), with the reasons
+printed. The label above the box shows the tracker's score and how much the
+box looks like the object.
+
+`--tracker csrt` switches to OpenCV's CSRT tracker for comparison. In a
+simulated phone pick-up (covered by a hand for a third of a second, then lifted
+2.2 times closer and tilted 25°), ViT stayed within 8 px. CSRT drifted 73 px off
+without noticing, since it reports no confidence score, and was 2.4 times
+slower.
+
+Tracking needs OpenCV's ViT tracker model (the `models/` folder stays out of Git):
+
+```sh
+curl -L -o examples/applications/point-and-pick/models/vittrack.onnx \
+  https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/object_tracking_vittrack/object_tracking_vittrack_2023sep.onnx
+```
+
+Re-finding matches the object's appearance from the photo the model saw within
+a window 2.5 times its box around the old position, in milliseconds and without
+a model call. It falls back to the model's box if the match is weak. On
+synthetic scenes the tracker ran at about 4 ms a frame, held a moving block to
+within a few pixels, and its score fell from about 0.85 to 0.1 when the object
+was removed.
+
+The laptop camera can't be calibrated with the on-screen board, so its lens is
+estimated from a typical 65° horizontal field of view (`--hfov-deg`) and the
+drawn line is approximate. `--no-ask` locks lines without calling the model.
+Anything the arm does (following, sweeping, picking) needs the robot.
+
+### Scene memory
+
+While the laptop tool runs, the vision model lists the objects in view every
+few seconds in the background (`--scene-interval-s`, default 5; a listing took
+about 10 s on a cluttered desk). The memory stores each item by its direction
+from the camera and merges repeat sightings: a similar label within 6° is the
+same item. Directions are the reliable part of image geometry, needing only
+the lens and the camera's orientation; distances aren't stored on the laptop.
+Numbered boxes, the left-to-right order, each item's immediate neighbours ("3
+phone is between 2 pen and 4 pen") and whether it is left, ahead or right of
+the camera are shown in the bottom-left corner. Items unseen for 30 s are
+marked as possibly moved.
+
+Each listing also asks what the person is most likely doing and what they may
+want or do next, given earlier activity notes and recent events (what was
+pointed at or asked). A desk frame where someone had just asked "where is my
+mouse?" and was pointing at it came back as "pointing toward the white
+computer mouse, likely showing where it is", with "may pick up or use the white
+computer mouse" next. The activity is shown on the fourth status line, printed
+when it changes, and fed into the hand decisions and answers.
+
+Type a question in the terminal while it runs, such as "what is between the
+mouse and the bottle?" or "what am I doing?". It is answered from the memory's facts in a couple of
+seconds, without another image.
+
+When a pointing line locks, the first remembered item it runs into is chosen
+at once, with no model call. Only if the line meets no known item is the frame
+sent to the model. `--no-scene` turns the memory off.
+
+Box tracking is on hold and off by default; `--track` turns it back on.
+
+### Handing over (decision only)
+
+Hold your hand still in one pose for 2 seconds. Any pose counts except
+pointing, which has its own path, and a palm facing down, which is resting
+rather than presenting. The palm's direction comes from the wrist and the index
+and pinky knuckles, rotated into the camera frame with the hand's pose. A
+right hand pointing palm-down read as down, and so did the same frame mirrored
+into a left hand. The third status line shows the pose, the palm direction and
+the time held. A close-up of the
+hand, the full view and the scene memory's facts go to the vision model in one
+call (about 4 s), and it decides what you want:
+
+- an empty open palm: give. It picks the remembered item you most likely want,
+  and highlights it. The item must fit the hand's shape. The model is asked to
+  look closely at the hand: an open palm facing up can only take something
+  small or flat, a cylinder grip suggests a bottle, cup or marker about that
+  wide, and a pinch suggests something thin. It judges the shape from an
+  enlarged close-up rather than from rules over landmarks, and reports what
+  the hand seems shaped for. Among fitting items it prefers one you pointed at
+  or asked about, then one that fits what you're doing.
+- a hand holding an object, or an object resting on the palm: take. It says
+  where to put it: back where it was, if it matches a remembered item that has
+  gone missing from its spot, else a spot beside a remembered item.
+- otherwise, nothing. It is told to prefer this when unsure.
+
+The memory logs what you pointed at and asked about as context. There's one
+decision per held-out hand; move your hand away or change its pose for another.
+Nothing moves yet. When the arm carries these out, approaching a person's hand
+will need slow speeds, stopping short of the hand and, for take, waiting until
+the person lets go.
+
+### Steadier hand detection
+
+All tools smooth the 21 hand landmarks over time with One Euro filters (pixel
+and metric): strong smoothing while the hand is still, little lag while it
+moves. In simulation with MediaPipe-like noise, a still hand's pixel jitter
+fell from 2.4 to 0.8 px and the index-finger score's wobble fell fourfold; a
+hand moving at 300–1000 px/s lagged by about 6–14 ms. The filters restart when
+the hand is lost, so a re-detected hand doesn't blend with the old one.
+
+MediaPipe's thresholds are split: 0.7 to find a new hand, 0.5 to keep tracking
+one. A high tracking threshold makes it drop tracking and re-detect from
+scratch, and each re-detection makes the landmarks jump. `laptop_pointing.py`
+has `--no-smooth`, `--detection-confidence` and `--tracking-confidence` to
+compare.
+
 ## Code layout
 
 | Module | Responsibility |
@@ -262,6 +398,7 @@ the arm before you answer.
 | `point_and_pick/rigid_transforms.py` | 4x4 transform helpers (`a_from_b` naming) |
 | `track_hand.py` | Step 2 command line: follow your hand |
 | `point_and_pick/hand_detector.py` | MediaPipe hand landmarks and palm centre |
+| `point_and_pick/landmark_filter.py` | One Euro filters that steady the landmarks |
 | `point_and_pick/kinematics.py` | SO-101 forward kinematics from the station's URDF |
 | `point_and_pick/camera_aim.py` | Pan and wrist-flex angles that centre a pixel |
 | `point_and_pick/state_history.py` | Arm joints at the moment a frame was captured |
@@ -269,7 +406,13 @@ the arm before you answer.
 | `point_and_pick/hand_follower.py` | Keeps a hand centred: prediction plus pan/tilt aiming (steps 2 and 3b) |
 | `point_to_table.py` | Step 3a command line: point at the table |
 | `point_and_pick/pointing.py` | Pointing gesture, 3D finger ray, table intersection |
-| `point_and_pick/pointing_lock.py` | Locks a steady table point or pointing line from noisy frames |
+| `point_and_pick/pointing_lock.py` | Locks a steady table point or pointing line; `SteadyLineLock` holds it 1.5 s |
+| `laptop_pointing.py` | Pointing and object finding on the laptop camera, no robot |
+| `point_and_pick/laptop_camera.py` | Laptop camera frames and an estimated lens model |
+| `point_and_pick/scene_memory.py` | Remembers items by direction; relations; snaps a pointing line to a known item |
+| `point_and_pick/hand_state.py` | Hand pose (open, closed, curled, pointing) and steadiness |
+| `point_and_pick/scene_watcher.py` | Background scene listings and question answering on worker threads |
+| `point_and_pick/object_tracker.py` | Tracks the boxed object (OpenCV ViT), checked against origin and recent pivots |
 | `point_and_pick/pointing_view.py` | Shared frame loop, pointing analysis, overlay and table map |
 | `find_target.py` | Step 3b command line: sweep the pointing line and box the object |
 | `point_and_pick/look_pose.py` | Chooses a station-checked hover pose that frames the target |
