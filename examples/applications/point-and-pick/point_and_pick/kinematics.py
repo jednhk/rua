@@ -1,0 +1,134 @@
+"""SO-101 forward kinematics from the URDF the station uses.
+
+The station reports the tool pose only for the arm's current joints. Aiming the
+camera needs "where would the camera point for these other joints?", so we
+evaluate the same URDF chain here. `ArmKinematics.matching(state)` checks the
+result against the station's own tool pose before it is used.
+"""
+
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from point_and_pick.rigid_transforms import Matrix4, invert, make_transform
+from point_and_pick.station_frames import ToolPose
+
+JOINT_NAMES = (
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+)
+WRIST_LINK = "gripper_link"
+"""The link that wrist_roll turns; the gripper body, tool point and camera ride on it."""
+
+DEFAULT_URDF = (
+    Path(__file__).resolve().parents[4] / "robots/so101/robot-soft-gripper-camera.urdf"
+)
+
+
+@dataclass(frozen=True)
+class _Joint:
+    name: str
+    parent_from_joint: Matrix4
+    axis: np.ndarray | None
+
+
+class ArmKinematics:
+    def __init__(self, chain: list[_Joint], gripper_from_tool: Matrix4) -> None:
+        self._chain = chain
+        self.gripper_from_tool = gripper_from_tool
+
+    @classmethod
+    def matching(
+        cls, joints: Sequence[float], tool: ToolPose, urdf: Path = DEFAULT_URDF
+    ) -> "ArmKinematics":
+        """Build the chain and anchor the tool point to one station reading."""
+        chain = _load_chain(urdf, WRIST_LINK)
+        bare = cls(chain, np.eye(4))
+        return cls(
+            chain, invert(bare.world_from_gripper(joints)) @ tool.world_from_tool
+        )
+
+    def world_from_gripper(self, joints: Sequence[float]) -> Matrix4:
+        angles = dict(zip(JOINT_NAMES, joints, strict=True))
+        transform = np.eye(4)
+        for joint in self._chain:
+            transform = transform @ joint.parent_from_joint
+            if joint.axis is not None:
+                transform = transform @ make_transform(
+                    _axis_angle(joint.axis, angles[joint.name]), [0, 0, 0]
+                )
+        return transform
+
+    def world_from_tool(self, joints: Sequence[float]) -> Matrix4:
+        return self.world_from_gripper(joints) @ self.gripper_from_tool
+
+    def disagreement_mm(self, joints: Sequence[float], tool: ToolPose) -> float:
+        """How far our tool position is from the station's, for a sanity check."""
+        ours = self.world_from_tool(joints)[:3, 3]
+        return float(np.linalg.norm(ours - np.asarray(tool.position_m)) * 1000)
+
+
+def _load_chain(urdf: Path, end_link: str) -> list[_Joint]:
+    joints_by_child = {}
+    for element in ET.parse(urdf).getroot().findall("joint"):
+        origin = element.find("origin")
+        xyz = [
+            float(v)
+            for v in (
+                origin.get("xyz", "0 0 0") if origin is not None else "0 0 0"
+            ).split()
+        ]
+        rpy = [
+            float(v)
+            for v in (
+                origin.get("rpy", "0 0 0") if origin is not None else "0 0 0"
+            ).split()
+        ]
+        axis = element.find("axis")
+        moving = element.get("type") in ("revolute", "continuous")
+        joints_by_child[element.find("child").get("link")] = (
+            element.find("parent").get("link"),
+            _Joint(
+                name=element.get("name"),
+                parent_from_joint=make_transform(_rotation_from_rpy(*rpy), xyz),
+                axis=np.array([float(v) for v in axis.get("xyz").split()])
+                if moving and axis is not None
+                else None,
+            ),
+        )
+    chain, link = [], end_link
+    while link in joints_by_child:
+        link, joint = joints_by_child[link]
+        chain.append(joint)
+    chain.reverse()
+    names = [joint.name for joint in chain if joint.axis is not None]
+    if names != list(JOINT_NAMES):
+        raise ValueError(f"Unexpected joint chain in {urdf}: {names}")
+    return chain
+
+
+def _rotation_from_rpy(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    return np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ]
+    )
+
+
+def _axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
+    unit = axis / np.linalg.norm(axis)
+    cross = np.array(
+        [[0, -unit[2], unit[1]], [unit[2], 0, -unit[0]], [-unit[1], unit[0], 0]]
+    )
+    return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross

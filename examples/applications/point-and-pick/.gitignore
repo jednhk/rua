@@ -1,0 +1,6 @@
+# Per-arm calibration, captured views and the printable board stay local.
+calibration/
+# Downloaded model files.
+models/
+# Saved results from find_target.py.
+runs/

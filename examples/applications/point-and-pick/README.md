@@ -1,0 +1,280 @@
+# Point and Pick
+
+Point at an object with your index finger and the SO-101 finds it with its wrist
+camera and picks it up. This folder is built step by step; step 1, wrist-camera
+calibration, is here so far.
+
+## Step 1: calibrate the wrist camera
+
+Later steps turn pixels into table positions, so they need two things the
+hardware profile does not provide:
+
+- **Intrinsics**: the lens's focal length, image centre and distortion.
+- **Hand-eye transform**: where the camera sits on the tool (`tool_from_camera`).
+
+Both come from one capture session with a printed ChArUco board. The script only
+reads arm state and camera frames; it never commands motion.
+
+### 1. Print the board
+
+From the repository root:
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/calibrate_wrist_camera.py board
+```
+
+Print `calibration/charuco_board.png` at 100% ("actual size"), glue it flat to
+card or board, and measure one square with a ruler (nominally 25 mm).
+
+### 2. Capture views
+
+Lay the board flat on the table in front of the arm, where it will not move.
+Start the station with the wrist camera registered, then:
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/calibrate_wrist_camera.py \
+  capture --camera wrist --square-mm 25.0
+```
+
+Move the arm to a pose that sees the board and hold it still; press **SPACE** when
+the corners show green (or just hold still; see below). Repeat for 12–20 views, then press **Q** to solve.
+
+Move the arm by hand with torque off (support it: an unpowered arm falls), or with
+the viewer's manual controls. A view is only saved while the arm is still,
+because frames and arm state are not time-synchronized.
+
+For a good result:
+
+- Tilt the camera in different directions, about 20–40° from looking straight down.
+- Roll the wrist between views. Views that only slide the arm cannot locate the camera.
+- Vary the distance, and include views with the board near the image edges.
+- Keep the board sharp: no motion blur, no glare.
+
+Views are saved automatically when the arm holds still for about a second in a
+pose different enough from earlier views. SPACE also saves; `--no-auto` turns
+automatic saving off.
+
+#### No printer: show the board on this computer
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/calibrate_wrist_camera.py \
+  capture --camera wrist --board-on-screen
+```
+
+The board fills the screen with status and a camera preview beside it. Place the
+computer where the wrist camera can see the screen, then leave it completely
+still. Don't type on it during the capture, because automatic saving means you
+don't need to. Measure one square on the screen with a ruler while it is shown;
+the script asks for the size at the end. Use full brightness and turn off night
+mode and auto-dimming. The board does not need to be on the table, so ignore the
+report's board height line.
+
+### 3. Read the report
+
+| Line | Good | Means |
+| --- | --- | --- |
+| Lens fit | < 0.5 px | How well the lens model fits the board corners |
+| Arm-pose prediction | < 3 px | Predicting the board in each image from arm pose alone: the end-to-end check |
+| Board position agreement | < 3 mm | How closely all views agree on where the board lies |
+| Board height in world | ≈ board thickness | Confirms the table plane is where the profile says (Z = 0) |
+
+The calibration is saved to `calibration/wrist_camera.json`. If you re-measure the
+square, re-solve without capturing again:
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/calibrate_wrist_camera.py \
+  solve --square-mm 24.8
+```
+
+### 4. Check it live
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/calibrate_wrist_camera.py \
+  check --camera wrist --square-mm 25.0
+```
+
+A cross is drawn where the calibration says the tool point is: the midpoint
+between the fingertips. It should stay between the fingertips as you move the
+arm. With the board in view, its origin is shown in world millimetres; the value
+should hardly change as the arm moves.
+
+If the board is never found even when it is clearly in view, the camera image may
+be mirrored: ArUco markers cannot be read in a mirror image.
+
+## Step 2: follow your hand
+
+The wrist camera follows your palm. Only `shoulder_pan` and `wrist_flex` move,
+so the tool stays where you put it and the camera only looks around. Goals are
+streamed to the station with the joint-stream API.
+
+Download MediaPipe's hand model once (the `models/` folder stays out of Git):
+
+```sh
+curl -L -o examples/applications/point-and-pick/models/hand_landmarker.task --create-dirs \
+  https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```
+
+Try a dry run first: nothing is powered, and the overlay shows the turn it would make.
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/track_hand.py \
+  --camera wrist --dry-run
+```
+
+Then run it live. With torque off, hold the arm in a watch pose (tool raised, camera
+facing where you'll stand, room to turn either way) and press Enter to power it:
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/track_hand.py --camera wrist
+```
+
+Press **Q** in the preview to stop. The arm stops and holds, then asks before
+turning torque off. Defaults are deliberately gentle: 30°/s, at most 60° of pan
+and 35° of tilt from the start pose, and at most 15° per frame (`--max-speed-deg`,
+`--pan-limit-deg`, `--tilt-limit-deg`).
+
+Each frame is matched to the arm's joints *when it was captured*, so camera lag
+slows tracking but doesn't make it overshoot. Without a hand in view, the arm
+holds its last goal.
+
+A constant-velocity Kalman filter tracks the palm in world coordinates. The
+camera aims where the hand is expected to be `--predict-ms` from now (default
+150 ms), which covers the arm's own lag. The yellow circle in the preview marks
+that predicted point. A detection more than 15 cm from the prediction is ignored
+as a glitch unless three in a row agree, and predicted speed is capped at
+1.5 m/s. In simulation, prediction cut aiming error 3–5× for a moving hand and
+added about 3 mm of jitter for a still one. `--predict-ms 0` turns it off.
+
+For low camera lag, run a release build of the station with local cameras. On
+one setup this cut frame age from about 660 ms to 26 ms and raised the frame
+rate from 4 to 20 fps. A dev build decodes MJPEG unoptimized, and LiveKit adds a
+cloud round trip to every snapshot:
+
+```sh
+CC=clang-21 CXX=clang++-21 cargo build --release --locked -p hebbian-rua-server -p livekit-cameras
+target/release/hebbian-rua-server serve --no-recording --local-only-no-remote-cameras --camera wrist=<device>
+```
+
+## Step 3a: point at the table
+
+Point at a spot on the table with your index finger; the tool finds where the
+finger's line meets the table. Nothing moves.
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/point_to_table.py --camera wrist
+```
+
+The camera window shows your hand and the pointing ray. The top-down map shows
+the robot base, the camera, your fingertip and the table point on a 10 cm grid.
+Once the point holds steady (within 5 cm for 8 frames), it locks and is printed
+in robot coordinates: millimetres, +X forward from the base, +Y to the robot's
+left. Pass `--table-height-mm` to intersect at object-top height instead of the
+table surface.
+
+How the 3D ray is found: MediaPipe gives each landmark both in pixels and in
+metres around the hand, so OpenCV's `solvePnP` recovers the hand's pose relative
+to the camera. A line fitted through the four index-finger points, moved into the
+world frame with the wrist-camera calibration, is the pointing ray. In
+simulation with an exact hand model, the table point was within 1–4 mm (median)
+for 1–2 px landmark noise. Real hands differ from MediaPipe's average hand, and
+people don't point exactly along their finger, so expect a few centimetres per
+30 cm of reach. Check by pointing at something whose position you know.
+
+## Step 3b: point along a line; the arm searches it
+
+Point at an object. The arm sweeps its camera along your pointing line, and a
+vision model names the first object the line runs into. The line can go in any
+direction; it doesn't have to meet the table. Set `OPENAI_API_KEY` (default
+provider, `gpt-5.4-mini`) or `GEMINI_API_KEY` (`--provider gemini`,
+`gemini-4-argon`) in `.env`.
+
+Try a dry run first. It locks the line and plans the sweep without powering
+the arm. Hold the arm raised: the station won't plan from a folded pose it
+considers in self-collision.
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/find_target.py --camera wrist --dry-run
+```
+
+Then run it live:
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/find_target.py --camera wrist
+```
+
+1. With torque off, hold the arm in an open watch pose (upper arm raised and
+   forward, wrist well away from the shoulder) and press Enter to power it.
+2. Point. The camera follows your hand as in step 2 (pan and wrist flex only,
+   60°/s, Kalman prediction). It keeps the palm 30% of the way down the image,
+   above the gripper fingers that cover the bottom (`--hand-at`). When the line
+   holds steady (fingertip within 3 cm, direction within 4°, for 8 frames), the
+   stability countdown begins. Detection, presence and tracking thresholds are 0.85.
+3. Keep pointing steadily for 1.5 s to start the search automatically. The camera
+   window shows the elapsed hold time. Losing the point, changing direction or
+   position beyond the limits, or a frame gap over 0.5 s restarts the countdown.
+   Your hand can stay in view. Press **Q** to cancel.
+4. The wrist camera first pivots upward by 15° for a higher view. The tilt
+   direction comes from the calibrated camera orientation; only wrist flex
+   changes. After the move completes, the sweep is planned from the raised pose.
+   An incomplete or limited pivot stops the search. Dry run includes the proposed
+   pivot without moving. The arm then looks along the line: it stays where it is and turns the camera
+   (shoulder pan and wrist flex) through up to six stops, taking a photo at
+   each with the line drawn on it. The stops run from 5 cm past your fingertip
+   to where the line meets the table, then 15 cm further along the table
+   (people tend to point short). The line doesn't need to come within the arm's
+   reach. Only if turning can't see any of it does the arm move to look poses
+   near the line instead (`--max-speed-deg` for those moves).
+5. One model call over all the photos picks the photo and box of the first
+   object along the line (about 5 s for three photos). The arm returns to that
+   stop and shows the box. Photos and the answer are saved under `runs/`.
+6. The arm goes straight back to where it last saw your hand and follows it
+   again, ready for the next point. Press **Q** in the camera window to finish.
+
+In the travelling fallback, each stop's pose is planned like a table target:
+the tool sits above the point and set back towards the base, with the fingers
+aimed at the point, previewed by the station in one batch. Pointing straight down is usually beyond the
+wrist's range, and the station's default near-horizontal pose leaves low
+targets below the camera's 41° vertical view. Poses the station can only reach
+approximately are accepted, because image positions are computed from the
+joints the station actually returns.
+
+The station refuses to plan from a pose its model considers in self-collision,
+and it stops streamed motion that would enter one. On one arm, the folded rest
+pose with the camera on top counted as one, and following a hand from a folded
+watch pose tilted the camera mount into the shoulder. Start from an open pose.
+
+However a run ends (finished, safety stop, error or Ctrl-C), the script says
+whether the arm is still powered and asks before turning torque off. Support
+the arm before you answer.
+
+## Code layout
+
+| Module | Responsibility |
+| --- | --- |
+| `calibrate_wrist_camera.py` | Command line: `board`, `capture`, `solve`, `check` |
+| `point_and_pick/charuco_board.py` | Board definition, printing and detection |
+| `point_and_pick/station_frames.py` | Camera frames paired with the still arm's tool pose |
+| `point_and_pick/capture_session.py` | Saves and loads captured views |
+| `point_and_pick/camera_intrinsics.py` | Lens calibration and point projection |
+| `point_and_pick/hand_eye.py` | Camera mount on the tool, with quality measures |
+| `point_and_pick/calibration_solve.py` | Session to calibration plus the report |
+| `point_and_pick/wrist_camera.py` | Saved calibration; projects world points and casts pixel rays |
+| `point_and_pick/rigid_transforms.py` | 4x4 transform helpers (`a_from_b` naming) |
+| `track_hand.py` | Step 2 command line: follow your hand |
+| `point_and_pick/hand_detector.py` | MediaPipe hand landmarks and palm centre |
+| `point_and_pick/kinematics.py` | SO-101 forward kinematics from the station's URDF |
+| `point_and_pick/camera_aim.py` | Pan and wrist-flex angles that centre a pixel |
+| `point_and_pick/state_history.py` | Arm joints at the moment a frame was captured |
+| `point_and_pick/motion_predictor.py` | Kalman filter that predicts where the hand is going |
+| `point_and_pick/hand_follower.py` | Keeps a hand centred: prediction plus pan/tilt aiming (steps 2 and 3b) |
+| `point_to_table.py` | Step 3a command line: point at the table |
+| `point_and_pick/pointing.py` | Pointing gesture, 3D finger ray, table intersection |
+| `point_and_pick/pointing_lock.py` | Locks a steady table point or pointing line from noisy frames |
+| `point_and_pick/pointing_view.py` | Shared frame loop, pointing analysis, overlay and table map |
+| `find_target.py` | Step 3b command line: sweep the pointing line and box the object |
+| `point_and_pick/look_pose.py` | Chooses a station-checked hover pose that frames the target |
+| `point_and_pick/line_sweep.py` | Plans camera stops along a pointing line: turn-to-look, or travel as a fallback |
+| `point_and_pick/object_finder.py` | Vision-model box: one marked image, or the first object along a line across photos |
+| `point_and_pick/joint_stream.py` | Joint stream with keepalive; always stops on exit |
+
+Calibration files are per arm and stay out of Git (see `.gitignore`).
