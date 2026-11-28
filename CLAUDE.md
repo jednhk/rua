@@ -140,19 +140,47 @@ measurements. Keep it current when behaviour changes.
 
 ### Plan
 
-1. Test the laptop features on real hands: shape-aware give, take, activity.
-2. With the arm: `find_target.py --dry-run`, then live sweeps; tune
-   `overview_pose.py`; `agent_arm.py` dry runs, then `locate`, `overview_n_turn`
-   and `track_n_pick` to hover.
-3. Depth scene camera (model to confirm): camera source with depth, 3D items
-   and pointing line, calibration to robot coordinates.
-4. Grasp: hover, wrist-camera centring (`CameraAimer` aimed at the object),
-   descend, grip check.
+Current state and next steps in detail: `examples/applications/point-and-pick/HANDOFF.md`.
+
+1. Done on the real arm: servo calibration (joint-offset corrections fitted
+   from wrist-camera board views), wrist-camera calibration, phone scene camera
+   over LiveKit placed in the robot frame (`calibrate_scene_camera.py`), a top
+   pick that lifted an extrusion.
+2. Next: centred close for short objects (height < ~1.5x width): centre the
+   gripper, open to clear the object, close until the gripper stalls, no
+   press step; keep offset-and-press for tall narrow objects. Choose
+   automatically from the measured size.
+3. Then the ~3 cm forward shortfall of both cameras (measure against the
+   ChArUco board), and the pan zero (~3 deg at one pose, inconsistent at
+   another).
+4. Test the laptop features on real hands: shape-aware give, take, activity.
 5. Hand-overs on the arm: slow approach, stop short of the hand, release only
    once the person lets go.
 
 ### Gotchas that cost time
 
+- Real arm 5B7B008348: its gripper is mounted half a turn round from the
+  station's model relative to the wrist camera. Keep the roll as calibrated
+  (camera and collision model right) and run picks with
+  `POINT_AND_PICK_JAWS_FLIPPED=1`; correcting the roll put the model's camera
+  mount inside the shoulder and the station refused every move.
+- `so101 setup` saves to `~/.config/so101-setup/`; a station built before
+  that default moved reads the old team folder and refuses ("differs from the
+  registry"). `sop/start_station.sh` sets both folder variables.
+- Calibration views must be taken with the arm holding itself still (powered
+  poses): hand-held views were too noisy to show the elbow/flex zeros being
+  12 deg off. Check heights with a ruler afterwards.
+- A phone scene camera needs `sop/start_station.sh --phone` (LiveKit mode;
+  the wrist camera then lags ~230 ms instead of 26-85 ms) and a new
+  `phone-invite` after every station restart; if it moves, rerun `place`.
+- Park the arm before the scene camera looks: over the object it hides it.
+  Name objects specifically ("red tape roll on the checkerboard paper"); a
+  vague name got a white roll elsewhere on the desk.
+- Gripper angles differ per arm (this one: -0.12 closed, -2.03 open); use the
+  station's `gripper_opening` (0-1). After a stall the station ignores goals
+  on the same side until `stop()`.
+- Don't filter tool output with grep when checking motion results: a pose run
+  printed "done" having moved nothing (0 reachable poses) and it went unseen.
 - `locate` once took the box's bottom edge as the object's base. A rolled look
   pose (yaw 90) put a 160 mm bottle 128 mm off. It now walks from the box centre
   towards image world-down, then steps to the centre by half the width (capped
