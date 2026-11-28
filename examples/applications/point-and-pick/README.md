@@ -6,6 +6,9 @@ probably want handed over. A vision model (`gpt-6-luna` by default) keeps a
 running memory of the objects on the table and what you seem to be doing, and
 uses it to fill the gaps.
 
+**With the arm, follow [SOP.md](SOP.md)**: a step-by-step bring-up with a
+script for every step (`sop/sop.sh`).
+
 ## What works today
 
 | Part | Status | Script |
