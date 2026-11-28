@@ -73,6 +73,8 @@ NEW_VIEW_SCALE = 0.15
 """A lens view is new if the board's centre moved this far, or its size changed
 by this share, from every saved view."""
 PLACE_MIN_SAMPLES = 3
+OUTLIER_FACTOR = 2.5
+OUTLIER_MIN_MM = 10.0
 BOARD_ON_TABLE_MM = 15.0
 """The board's origin, seen by the wrist camera, should be this close to the
 table height; more means the wrist calibration or the board is off."""
@@ -199,6 +201,10 @@ async def place(
     square_mm: SquareOption = None,
     wrist_calibration: Path = WRIST_CALIBRATION,
     requested_arm: ArmOption = None,
+    seconds: Annotated[
+        float | None,
+        Parameter(help="Finish by itself after this long (else press Q)."),
+    ] = None,
 ) -> None:
     """Place the scene camera in the robot frame from a board on the table."""
     load_environment()
@@ -219,6 +225,7 @@ async def place(
     print("don't touch it. Hold the arm still with the wrist camera seeing the")
     print(f"board, in {PLACE_MIN_SAMPLES}-6 different poses. Q: finish.")
     async with StationClient() as station:
+        started = time.time()
         arm = await station.resolve_arm_name(requested_arm)
         try:
             while True:
@@ -255,6 +262,8 @@ async def place(
                     )
                 preview = draw_detection(scene, in_scene) if in_scene else scene
                 _show(preview, lines, (0, 200, 0) if in_scene else (0, 0, 255))
+                if seconds is not None and time.time() - started > seconds:
+                    break
                 if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                     break
         finally:
@@ -262,6 +271,10 @@ async def place(
     if len(samples) < PLACE_MIN_SAMPLES:
         print(f"Only {len(samples)} samples; need {PLACE_MIN_SAMPLES}+. Run it again.")
         return
+    all_samples = list(samples)
+    samples, board_heights, dropped = _drop_outliers(samples, board_heights)
+    if dropped:
+        print(f"Dropped {len(dropped)} outlier sample(s): {[i + 1 for i in dropped]}")
     world_from_camera = _average_pose(samples)
     spread_mm = max(
         float(np.linalg.norm(s[:3, 3] - world_from_camera[:3, 3])) * 1000
@@ -273,6 +286,8 @@ async def place(
     data["world_from_camera"] = world_from_camera.tolist()
     data["placement"] = {
         "samples": len(samples),
+        "dropped_samples": [i + 1 for i in dropped],
+        "all_samples_world_from_camera": [x.tolist() for x in all_samples],
         "camera_position_mm": np.round(world_from_camera[:3, 3] * 1000)
         .astype(int)
         .tolist(),
@@ -365,6 +380,32 @@ async def check(
                     break
         finally:
             cv2.destroyAllWindows()
+
+
+def _drop_outliers(
+    samples: list[NDArray[np.float64]], heights: list[float]
+) -> tuple[list[NDArray[np.float64]], list[float], list[int]]:
+    """Drop the sample furthest from the average while it is far worse than the
+    rest (more than OUTLIER_FACTOR times the median distance, and over
+    OUTLIER_MIN_MM), keeping PLACE_MIN_SAMPLES. One bad view (the board's
+    height read 23 mm off where the others read 0-9) tilted the average 3.7
+    degrees; at 66 cm that moves table positions by centimetres."""
+    keep = list(range(len(samples)))
+    while len(keep) > PLACE_MIN_SAMPLES:
+        mean = _average_pose([samples[i] for i in keep])
+        # Position, plus the angle as the shift it causes at the table (~0.6 m away).
+        distance = [
+            float(np.linalg.norm(samples[i][:3, 3] - mean[:3, 3])) * 1000
+            + np.radians(rotation_angle_degrees(samples[i][:3, :3], mean[:3, :3])) * 600
+            for i in keep
+        ]
+        worst = int(np.argmax(distance))
+        median = float(np.median(distance))
+        if distance[worst] < max(OUTLIER_FACTOR * median, OUTLIER_MIN_MM):
+            break
+        keep.pop(worst)
+    dropped = [i for i in range(len(samples)) if i not in keep]
+    return [samples[i] for i in keep], [heights[i] for i in keep], dropped
 
 
 def _board_spec(square_mm: float | None) -> BoardSpec:
