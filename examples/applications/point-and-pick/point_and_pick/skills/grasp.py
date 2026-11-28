@@ -332,7 +332,9 @@ class _GraspSkill(Skill[GraspInput]):
         failed = await ctx.travel(payload["hover_joints"])  # type: ignore[arg-type]
         if failed is not None:
             return _stage(failed, "planned")
-        found = await locate(ctx, Target(label=label), rebox=True, triangulate=True)
+        # No scene camera here: the hovering arm hides the object from it (it
+        # boxed something else by the base) and it cost two vision calls.
+        found = await locate(ctx, Target(label=label), rebox=True)
         if isinstance(found, str):
             return SkillResult.error(
                 f"after hovering, it isn't in view: {found}",
