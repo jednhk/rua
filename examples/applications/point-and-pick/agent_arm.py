@@ -177,6 +177,7 @@ async def _run(
                             scene.watcher,
                             _view(scene_faces_robot, calibrated is not None),
                             calibrated,
+                            faces_robot=scene_faces_robot,
                         ),
                     )
                 if watch:
@@ -217,8 +218,11 @@ def _view(faces_robot: bool, calibrated: bool = False) -> str:
         else ""
     )
     return (
-        f"Sides and bearings are as seen from the scene camera. {side} Item "
-        f"numbers can be used as targets; the arm finds them in its wrist view.{where}"
+        "Use robot_side (and robot_bearing_deg, + = the robot's right) for "
+        "directions: they are already from the robot's point of view. "
+        f"camera_side and camera_bearing_deg are as the scene camera sees it. {side} "
+        f"Item numbers can be used as targets; the arm finds them in its wrist "
+        f"view.{where}"
     )
 
 
