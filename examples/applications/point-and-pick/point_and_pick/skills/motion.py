@@ -158,6 +158,9 @@ class OverviewNTurn(Skill[OverviewInput]):
         plan = ctx.plans.take(args.plan_id, self.name, key, joints)
         if isinstance(plan, str):
             return SkillResult.error(plan)
+        failed = await ctx.clear_of_table()
+        if failed is not None:
+            return failed
         for step in plan.payload["steps"]:  # type: ignore[union-attr]
             failed = await ctx.move(step["joints"])
             if failed is not None:
@@ -293,6 +296,9 @@ class TrackNPick(Skill[TrackNPickInput]):
         plan = ctx.plans.take(args.plan_id, self.name, key, joints)
         if isinstance(plan, str):
             return SkillResult.error(plan)
+        failed = await ctx.clear_of_table()
+        if failed is not None:
+            return failed
         failed = await ctx.move(plan.payload["hover_joints"])  # type: ignore[arg-type]
         if failed is not None:
             return SkillResult(

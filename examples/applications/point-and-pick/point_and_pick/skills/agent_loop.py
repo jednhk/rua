@@ -20,7 +20,9 @@ from point_and_pick.skills.events import AgentEvent, EventQueue
 from point_and_pick.skills.router import SkillRouter
 
 DEFAULT_MODEL = "gpt-6-luna"
-MAX_ROUNDS = 6
+MAX_ROUNDS = 12
+"""Enough for list, look (dry run + move) and pick (dry run + move) with a retry;
+six ran out on the way to a pick in the simulator."""
 
 INSTRUCTIONS = """\
 You decide what a robot arm next to a person at a desk should do, and you act
@@ -50,6 +52,10 @@ Rules:
   space, away from tall neighbours. Decline, and say why, if the gripper can't
   take it: wider than about 60 mm where it would be held, too heavy, fragile,
   liquid that could spill, or boxed in on both sides.
+  width_at_least_mm means the view couldn't measure the width: judge the size
+  from the images and context_get instead, not from that number.
+- If the item is in context_get but not in the wrist view, use look_at on it
+  (when offered) before picking; else overview_n_turn towards its side.
 - After a pick reports stage_reached grasped_and_lifted, the arm is holding it;
   placing is not built yet, so say so.
 - If a result is an error, read it and try at most one different approach. If
@@ -113,9 +119,42 @@ class AgentLoop:
                         f"=> {flag}{result.text[:300]}"
                     )
                 if turn.should_stop:
+                    await self._close_turn(
+                        client,
+                        adapter,
+                        turn.messages,
+                        "A call halted the arm: "
+                        "stop. Say in one sentence what happened.",
+                    )
                     return "Stopped: a call halted. Inspect the arm before continuing."
                 pending = turn.messages
-        return f"Stopped after {self.max_rounds} tool rounds without finishing."
+            # Out of rounds: hand back the last results first. A conversation
+            # left on unanswered tool calls makes the next request fail (seen:
+            # "No tool output found for function call").
+            summary = await self._close_turn(
+                client,
+                adapter,
+                pending,
+                "Out of tool rounds for this request: "
+                "don't call tools. Say in one sentence where things stand.",
+            )
+        return f"Stopped after {self.max_rounds} tool rounds: {summary}"
+
+    async def _close_turn(
+        self, client: object, adapter: object, outputs: list, note: str
+    ) -> str:
+        """Send pending tool outputs with a closing note, tools off; the reply."""
+        response = await client.responses.create(  # type: ignore[attr-defined]
+            model=self.model,
+            instructions=self.instructions,
+            tools=adapter.tools,  # type: ignore[attr-defined]
+            tool_choice="none",
+            input=[*outputs, {"role": "user", "content": note}],
+            previous_response_id=self._previous,
+            store=True,
+        )
+        self._previous = response.id
+        return response.output_text.strip()
 
     def start(self, events: EventQueue) -> threading.Thread:
         """Handle events on a background thread until `stop`."""

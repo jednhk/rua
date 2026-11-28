@@ -43,12 +43,14 @@ from point_and_pick.laptop_camera import (
     horizontal_fov_from_file,
 )
 from point_and_pick.object_finder import ObjectFinder, Provider
+from point_and_pick.scene_camera import SceneCamera, SceneSource
 from point_and_pick.scene_watcher import SceneWatcher, draw_memory
 from point_and_pick.skills.agent_loop import DEFAULT_MODEL, AgentLoop
 from point_and_pick.skills.arm import ArmContext
 from point_and_pick.skills.context_get import ContextGet
 from point_and_pick.skills.events import AgentEvent
 from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
+from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill, OverviewNTurn
 from point_and_pick.skills.router import SkillRouter
 from point_and_pick.station_frames import decode_jpeg
@@ -157,8 +159,25 @@ async def _run(
                 if scene_camera is not None:
                     scene = await _start_scene(station, scene_camera, finder)
                     ctx.memory = scene.watcher.memory  # item numbers -> labels
+                    calibrated = SceneCamera.load(
+                        scene_camera,
+                        CALIBRATION_DIRECTORY / f"{scene_camera}_camera.json",
+                    )
+                    if calibrated is not None:
+                        feed = scene
+                        ctx.scene = SceneSource(calibrated, lambda: feed.latest)
+                        skills.append(LookAt(ctx))
+                        print(
+                            f"{scene_camera} is calibrated to the robot: look_at "
+                            "and triangulation are on."
+                        )
                     skills.insert(
-                        0, ContextGet(scene.watcher, _view(scene_faces_robot))
+                        0,
+                        ContextGet(
+                            scene.watcher,
+                            _view(scene_faces_robot, calibrated is not None),
+                            calibrated,
+                        ),
                     )
                 if watch:
                     _background(_show_views(ctx, scene), "camera window")
@@ -184,15 +203,22 @@ async def _run(
             await offer_release(station, arm)
 
 
-def _view(faces_robot: bool) -> str:
+def _view(faces_robot: bool, calibrated: bool = False) -> str:
     side = (
         "It faces the robot from across the table, so its left is the robot's right."
         if faces_robot
         else "It looks the same way as the robot."
     )
+    where = (
+        " It is calibrated to the robot: table_mm is each item's position in the "
+        "robot frame (x forward, y to the robot's left), about 1 cm off; look_at "
+        "turns the wrist camera to an item."
+        if calibrated
+        else ""
+    )
     return (
         f"Sides and bearings are as seen from the scene camera. {side} Item "
-        "numbers can be used as targets; the arm finds them in its wrist view."
+        f"numbers can be used as targets; the arm finds them in its wrist view.{where}"
     )
 
 

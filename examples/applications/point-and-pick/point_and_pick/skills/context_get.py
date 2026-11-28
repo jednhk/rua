@@ -15,8 +15,10 @@ import time
 
 from pydantic import Field
 
+from point_and_pick.scene_camera import FIXED_POSE, SceneCamera
 from point_and_pick.scene_memory import SceneMemory
 from point_and_pick.scene_watcher import SceneWatcher
+from point_and_pick.skills.arm import object_geometry
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
 
 FRESH_TIMEOUT_S = 40.0
@@ -39,11 +41,17 @@ class ContextGet(Skill[ContextGetInput]):
     )
     input_model = ContextGetInput
 
-    def __init__(self, watcher: SceneWatcher, view: str = "") -> None:
+    def __init__(
+        self,
+        watcher: SceneWatcher,
+        view: str = "",
+        calibrated: SceneCamera | None = None,
+    ) -> None:
         """`view`: how the scene camera sits, told to the agent with every answer
         (for example that it faces the robot, so its left is the robot's right)."""
         self._watcher = watcher
         self._view = view
+        self._calibrated = calibrated
 
     async def run(self, args: ContextGetInput) -> SkillResult:
         waited = False
@@ -62,11 +70,15 @@ class ContextGet(Skill[ContextGetInput]):
         return SkillResult(self._context())
 
     def _context(self) -> dict[str, object]:
-        context = scene_context(self._watcher.memory, time.time())
+        context = scene_context(self._watcher.memory, time.time(), self._calibrated)
         return {**context, "camera_view": self._view} if self._view else context
 
 
-def scene_context(memory: SceneMemory, now: float) -> dict[str, object]:
+def scene_context(
+    memory: SceneMemory, now: float, calibrated: SceneCamera | None = None
+) -> dict[str, object]:
+    """With a scene camera calibrated to the robot, each item also gets
+    `table_mm`, from its latest box (no model call)."""
     on_screen = {item.number for item in memory.visible()}
     items = [
         {
@@ -76,6 +88,7 @@ def scene_context(memory: SceneMemory, now: float) -> dict[str, object]:
             "bearing_deg": round(item.bearing_deg),
             "seen_s_ago": round(now - item.last_seen),
             "on_screen": item.number in on_screen,
+            **_table_mm(item.box_px, calibrated),
         }
         for item in memory.current(now)
     ]
@@ -90,3 +103,12 @@ def scene_context(memory: SceneMemory, now: float) -> dict[str, object]:
             None if memory.last_listing is None else round(now - memory.last_listing)
         ),
     }
+
+
+def _table_mm(
+    box_px: tuple[int, int, int, int], calibrated: SceneCamera | None
+) -> dict[str, list[int]]:
+    if calibrated is None:
+        return {}
+    point, _, _ = object_geometry(calibrated.calibration, FIXED_POSE, box_px)
+    return {} if point is None else {"table_mm": [round(v * 1000) for v in point[:2]]}

@@ -150,12 +150,14 @@ class _GraspSkill(Skill[GraspInput]):
             result.data["trace"] = self._trace
             return result
 
-        found = await locate(ctx, args.target)
+        found = await locate(ctx, args.target, triangulate=True)
         if isinstance(found, str):
             return SkillResult.error(
                 found, hint="if it may be out of the wrist view, try overview_n_turn"
             )
-        if found.table_point_m is None or found.cut_off:
+        if found.best_point_m is None or (
+            found.cut_off and found.scene_point_m is None
+        ):
             return SkillResult(
                 {
                     "error": "can't place it reliably from this view (cut off at "
@@ -174,13 +176,13 @@ class _GraspSkill(Skill[GraspInput]):
             ctx.arm,
             await ctx.kinematics(),
             ctx.calibration,
-            found.table_point_m,
+            found.best_point_m,
         )
         if look is None:
             return SkillResult.error(
                 "no reachable hover pose sees it", located=found.summary()
             )
-        grip = _with_height(found.table_point_m, grip_z)
+        grip = _with_height(found.best_point_m, grip_z)
         half_width = _planning_half_width(found.width_m)
         grasp = await plan_grasp(
             ctx.station, ctx.arm, self.kind, grip, half_width, args.fixed_jaw
@@ -233,7 +235,7 @@ class _GraspSkill(Skill[GraspInput]):
         )
 
     def _grip_height(self, args: GraspInput, found: Located) -> float | str:
-        height = found.height_m
+        height = found.best_height_m
         if args.grip_height_mm is not None:
             grip = args.grip_height_mm / 1000
             if height is not None and grip > height + 0.01:
@@ -255,6 +257,9 @@ class _GraspSkill(Skill[GraspInput]):
             return SkillResult.error(plan)
         label = str(plan.payload["label"])
         half_width = float(plan.payload["half_width"])  # type: ignore[arg-type]
+        failed = await ctx.clear_of_table()
+        if failed is not None:
+            return _stage(failed, "planned")
 
         # 1-2. Hover, check the view, refine the position, plan again.
         grasp = await self._hover_and_replan(args, plan.payload, half_width)
@@ -319,7 +324,7 @@ class _GraspSkill(Skill[GraspInput]):
         failed = await ctx.move(payload["hover_joints"])  # type: ignore[arg-type]
         if failed is not None:
             return _stage(failed, "planned")
-        found = await locate(ctx, Target(label=label), rebox=True)
+        found = await locate(ctx, Target(label=label), rebox=True, triangulate=True)
         if isinstance(found, str):
             return SkillResult.error(
                 f"after hovering, it isn't in view: {found}",
@@ -330,17 +335,16 @@ class _GraspSkill(Skill[GraspInput]):
         if mismatch is not None:
             return mismatch
         grip = planned
-        if found.table_point_m is not None and not found.cut_off:
+        if found.best_point_m is not None and not found.cut_off:
             # The closer view also gives a better height, unless the agent chose.
             height = planned[2]
-            if args.grip_height_mm is None and found.height_m is not None:
+            if args.grip_height_mm is None and found.best_height_m is not None:
                 closer = self._grip_height(args, found)
                 height = closer if isinstance(closer, float) else height
             # Average the two views: either can be ~10 mm off (from the hover
             # pose a block once read 11 mm off where the first view was 1 mm).
             refined = (
-                _with_height(found.table_point_m, height)
-                + _with_height(planned, height)
+                _with_height(found.best_point_m, height) + _with_height(planned, height)
             ) / 2
             if np.linalg.norm(refined - planned) > REFINE_LIMIT_M:
                 return SkillResult.error(
