@@ -540,7 +540,7 @@ Run it:
 | `point_and_pick/skills/` | Skills (`base`), the router joining them with RUA tools, events, the agent loop, `context_get`, arm skills (`arm`, `motion`), picks (`grasp`) |
 | `point_and_pick/grasp_pose.py` | Station-checked grasp poses: approach, press, lift; the gripper's measured geometry |
 | `point_and_pick/overview_pose.py` | The raised, tilted-up look pose for `overview_n_turn` (first version, to tune) |
-| `sim/` | MuJoCo rehearsal: table scene with objects and a scene camera, runner, exact calibrations, `start_sim.sh`, `watch_cameras.py` |
+| `sim/` | MuJoCo rehearsal: table scene with objects and a scene camera, runner, exact calibrations, `start_sim.sh`, `watch_cameras.py`, `replay_contacts.py` (what a recorded move touched) |
 | `sop/` | The bring-up procedure's scripts (see SOP.md) |
 
 Calibration files are per arm and stay out of Git (see `.gitignore`).

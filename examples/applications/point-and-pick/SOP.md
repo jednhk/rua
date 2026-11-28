@@ -195,6 +195,18 @@ Notes:
   about once a second; type the x, y when `locate` asks for your measurement.
 - **Answer `k` (keep holding) at the torque-off prompt.** With torque off, the
   simulated arm falls onto the table and pushes objects, just as a real arm would.
+- **What did the arm touch?** After a move that tripped or pushed something,
+  replay it (from the repo root, with the sim's work directory):
+  ```sh
+  uv run --project examples/mujoco_sim --no-sync python \
+      examples/applications/point-and-pick/sim/replay_contacts.py \
+      /tmp/point-and-pick-sim --last 30 --objects start
+  ```
+  It poses the model at every 20 ms sample of the station's controller trace
+  and lists each contact (part, object, time, depth, the tool point then),
+  plus effort peaks and the largest following lag. Objects stay where you put
+  them (`start` = the scene file, default = where they are now), so a push
+  shows as growing depth. The trace has no gripper opening: pass `--gripper`.
 - Call the red object "red cylinder": the vision model won't accept "mug" for
   a plain cylinder.
 - Measured on 2026-11-28: `locate` 10 mm mean, 16 mm worst (8 views); `hover`
