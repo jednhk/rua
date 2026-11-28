@@ -475,9 +475,13 @@ class _GraspSkill(Skill[GraspInput]):
         # Only ever narrower: boxes at this range often take in a finger or a
         # shadow (a 40 mm block read 70-80 mm), and a wider plan opens the jaw
         # wider and shifts the grip, which twice drove a jaw into the object.
+        # A rim grasp keeps the outer size from the earlier views: the width
+        # here is read on one image row, which on a ring crosses the hole and
+        # measures a single wall (a 46 mm tape roll read 15 mm, its rim offset
+        # collapsed and the jaws fell into the hole).
         new_half_width = (
             half_width
-            if width is None
+            if width is None or args.rim_wall_mm is not None
             else float(np.clip(width / 2, MIN_HALF_WIDTH_M, half_width))
         )
         if (
