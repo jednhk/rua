@@ -30,6 +30,7 @@ rather than swing in on a joint-space path), the press and a lift LIFT_M up,
 each with its own IK, limit, self-collision and table checks.
 """
 
+import os
 import uuid
 from dataclasses import dataclass
 from itertools import product
@@ -46,6 +47,16 @@ from hebbian_rua.client.contract.station_api import (
 )
 
 GraspKind = Literal["top", "side"]
+
+JAWS_FLIPPED = os.environ.get("POINT_AND_PICK_JAWS_FLIPPED", "") == "1"
+"""Set POINT_AND_PICK_JAWS_FLIPPED=1 for an arm whose gripper is mounted half a
+turn round from the station's model relative to its wrist camera (arm
+5B7B008348: the model's camera board sits at tool y = +71 mm, the calibrated
+real camera at -68 mm once the jaws are made to match). The model then has
+either the camera or the jaws on the wrong side; keeping the camera right keeps
+the station's self-collision model true (with the jaws right, the model put
+the camera mount inside the shoulder in the folded pose and refused to move),
+and this flag swaps the jaws back for grasps."""
 
 PAN_AXIS_XY_M = np.array([0.0388, 0.0])
 """Where the shoulder-pan axis meets the table, robot frame (from the model)."""
@@ -198,9 +209,13 @@ def opening_for(width_m: float, behind_tips_m: float = 0.0) -> float:
 
 
 def tool_rotation(point_m: np.ndarray, tilt_deg: float, side: float) -> np.ndarray:
-    """Tool axes as columns: X = jaws' closing line (sideways), Z = approach."""
+    """Tool axes as columns: X = jaws' closing line (sideways), Z = approach.
+
+    `side` is where the real fixed jaw goes. With JAWS_FLIPPED the station's
+    tool frame is asked for half a turn round about Z (X and Y negated), which
+    puts the real fixed jaw there."""
     z = approach_direction(point_m, tilt_deg)
-    x = side * sideways_unit(point_m)
+    x = (-side if JAWS_FLIPPED else side) * sideways_unit(point_m)
     return np.column_stack([x, np.cross(z, x), z])
 
 

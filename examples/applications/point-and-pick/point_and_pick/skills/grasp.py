@@ -29,7 +29,6 @@ from typing import Literal
 import numpy as np
 from pydantic import Field
 
-from hebbian_rua.client.contract.station_api import CommandRecord
 from hebbian_rua.client.station_types import CommandResult, ResultOutcome
 from point_and_pick.grasp_pose import (
     GraspKind,
@@ -71,8 +70,6 @@ OPEN_SHORTFALL = 0.1
 """An opening above OPEN_CHECK_ABOVE must get within OPEN_SHORTFALL of its target."""
 HELD_MIN_OPENING = 0.07
 """Gripper opening (0 closed, 1 open) above which something is between the jaws."""
-OPEN_ANGLE_RAD = 1.5
-"""The profile's open_position_radians: converts jaw angles to openings."""
 DEFAULT_WIDTH_M = 0.04
 MIN_PLAN_WIDTH_M = 0.02
 MAX_PLAN_WIDTH_M = 0.05
@@ -563,9 +560,20 @@ class _GraspSkill(Skill[GraspInput]):
         held = await self._gripper_opening(again)
         after_lift = await locate(ctx, Target(label=label))
         moved_with_gripper = None
-        if isinstance(before_lift, Located) and isinstance(after_lift, Located):
+        if (
+            isinstance(before_lift, Located)
+            and isinstance(after_lift, Located)
+            and not before_lift.cut_off
+            and not after_lift.cut_off
+        ):
+            # Left on the table it shrinks (now ~6 cm farther); held, it keeps
+            # its size or grows. Only shrinking counts against it: on the real
+            # arm a held extrusion grew and was called left behind, and the
+            # pick let go of it. Cut off at the image edge (held close up, it
+            # fills the view between the fingers) the boxes can't be compared,
+            # so the camera abstains and the gripper's re-close decides.
             moved_with_gripper = (
-                _area_ratio(before_lift.box_px, after_lift.box_px) >= SAME_SIZE_RATIO
+                _grown(before_lift.box_px, after_lift.box_px) >= SAME_SIZE_RATIO
                 and _overlap(before_lift.box_px, after_lift.box_px) >= SAME_PLACE_IOU
             )
         frame = (
@@ -594,11 +602,9 @@ class _GraspSkill(Skill[GraspInput]):
         return held, moved_with_gripper, frame
 
     async def _gripper_opening(self, result: CommandResult | None) -> float | None:
-        finished = None if result is None else _finished_opening(result)
-        if finished is not None:
-            return finished
-        state = await self._ctx.station.arm(self._ctx.arm).state()
-        return None if state.gripper_opening is None else float(state.gripper_opening)
+        """After a gripper command `result`, its opening (0-1), station-scaled."""
+        del result  # the record's raw angle isn't scaled for this arm's gripper
+        return await _measured_opening(self._ctx)
 
     async def _back_out(self, grasp: GraspPlan) -> None:
         """Open and return along the approach to the pre-grasp pose."""
@@ -660,7 +666,7 @@ async def _gripper(ctx: ArmContext, opening: float) -> SkillResult | None:
             ResultOutcome.STOPPED_SHORT,
         ):
             return SkillResult.error(f"gripper {result.outcome}", detail=result.detail)
-        reached = _finished_opening(result)
+        reached = await _measured_opening(ctx)
         if opening < OPEN_CHECK_ABOVE or reached is None:
             return None
         if reached >= opening - OPEN_SHORTFALL:
@@ -677,14 +683,15 @@ async def _gripper(ctx: ArmContext, opening: float) -> SkillResult | None:
     )
 
 
-def _finished_opening(result: CommandResult) -> float | None:
-    """The gripper opening (0-1) a finished gripper command measured."""
-    if isinstance(result.record, CommandRecord):
-        phase = result.record.phase
-        gripper = phase.completion.gripper if phase.kind == "finished" else None
-        if gripper is not None:
-            return float(gripper.measured_angle_radians) / OPEN_ANGLE_RAD
-    return None
+async def _measured_opening(ctx: ArmContext) -> float | None:
+    """The gripper opening (0 closed, 1 open) as the station reports it.
+
+    The station scales the jaw angle by this arm's own closed and open angles.
+    Dividing the command record's raw angle by the simulator's 1.5 rad instead
+    read a real arm's gripper (closed -0.12 rad, open -2.03 rad) at -0.70 when
+    it had opened to 0.49, and stopped a pick that was going fine."""
+    state = await ctx.station.arm(ctx.arm).state()
+    return None if state.gripper_opening is None else float(state.gripper_opening)
 
 
 def _stage(failed: SkillResult, stage: str) -> SkillResult:
@@ -740,13 +747,13 @@ def _mm(point: np.ndarray) -> list[int]:
     return [round(v * 1000) for v in point]
 
 
-def _area_ratio(
+def _grown(
     before: tuple[int, int, int, int], after: tuple[int, int, int, int]
 ) -> float:
-    """Area of `after` over area of `before` (the smaller over the larger)."""
+    """Area of `after` over area of `before`: below 1 it shrank."""
     a = max(1, (before[2] - before[0]) * (before[3] - before[1]))
     b = max(1, (after[2] - after[0]) * (after[3] - after[1]))
-    return min(a, b) / max(a, b)
+    return b / a
 
 
 def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -804,11 +811,17 @@ def _hover_estimate(found: Located, planned: np.ndarray) -> np.ndarray:
     best = found.best_point_m
     if found.both_views_agree and best is not None:
         return (best + plan) / 2
-    estimates = [
-        point
-        for point in (found.table_point_m, found.scene_point_m)
-        if point is not None
-    ]
+    # The arm hovering over the object often hides it from the scene camera,
+    # which then boxes something else (on the real arm: a point by the base,
+    # its ray 109 mm from the wrist's); the median then let the wrist's
+    # close-up, short on tall objects, decide, and the pick stopped 46 mm off.
+    scene = found.scene_point_m
+    if (
+        scene is not None
+        and float(np.linalg.norm(scene[:2] - plan[:2])) > REFINE_LIMIT_M
+    ):
+        scene = None
+    estimates = [point for point in (found.table_point_m, scene) if point is not None]
     if len(estimates) < 2:
         return (estimates[0] + plan) / 2 if estimates else plan
     return np.median(np.array([plan, *estimates]), axis=0)

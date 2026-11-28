@@ -226,14 +226,14 @@ async def place(
     print(f"board, in {PLACE_MIN_SAMPLES}-6 different poses. Q: finish.")
     async with StationClient() as station:
         started = time.time()
+        last_status = 0.0
         arm = await station.resolve_arm_name(requested_arm)
         try:
             while True:
                 frame = await grab_posed_frame(station, arm, wrist_camera)
-                scene = _fit(
-                    decode_jpeg((await station.camera_jpeg(camera)).jpeg), scene_lens
-                )
-                in_scene = finder.find(scene)
+                raw = decode_jpeg((await station.camera_jpeg(camera)).jpeg)
+                scene = _fit(raw, scene_lens)
+                in_scene = _find_at_full_size(finder, raw, scene_lens)
                 in_wrist = finder.find(frame.image_bgr) if frame else None
                 now = time.time()
                 ready = auto.ready(frame, now) and in_scene and in_wrist
@@ -242,6 +242,15 @@ async def place(
                     f"wrist: {'board' if in_wrist else 'no board' if frame else 'arm moving'}"
                     f"   samples {len(samples)}"
                 ]
+                if now - last_status >= 1.0:
+                    last_status = now
+                    print(
+                        f"status: wrist frame {'ok' if frame else 'none'}, held "
+                        f"{auto.seconds_held(now):.1f}s, scene corners "
+                        f"{in_scene.corner_count if in_scene else 0}, wrist corners "
+                        f"{in_wrist.corner_count if in_wrist else 0}, samples {len(samples)}",
+                        flush=True,
+                    )
                 if ready:
                     assert frame is not None
                     assert in_scene
@@ -428,6 +437,23 @@ def _fit(image: NDArray[np.uint8], intrinsics: CameraIntrinsics) -> NDArray[np.u
         return fit_to_size(image, intrinsics.image_width, intrinsics.image_height)
     except ValueError as error:
         raise SystemExit(f"{error}. Turn it back, or run `lens` again.") from None
+
+
+def _find_at_full_size(
+    finder: BoardFinder, raw: NDArray[np.uint8], intrinsics: CameraIntrinsics
+) -> BoardDetection | None:
+    """Find the board in the frame as sent, then scale its corners to the lens's
+    size: shrinking a 960x540 frame to a 640x360 lens first lost corners on a
+    board far from the camera (8 found, the minimum)."""
+    detection = finder.find(raw)
+    if detection is None:
+        return None
+    scale = intrinsics.image_width / raw.shape[1]
+    return BoardDetection(
+        corner_ids=detection.corner_ids,
+        object_points=detection.object_points,
+        image_points=(detection.image_points * scale).astype(np.float32),
+    )
 
 
 def _board_pose(
