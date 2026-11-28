@@ -77,8 +77,11 @@ AXIS_ALIGNED = 0.9
 OPEN_CHECK_ABOVE = 0.2
 OPEN_SHORTFALL = 0.1
 """An opening above OPEN_CHECK_ABOVE must get within OPEN_SHORTFALL of its target."""
-HELD_MIN_OPENING = 0.07
-"""Gripper opening (0 closed, 1 open) above which something is between the jaws."""
+HELD_MIN_OPENING = 0.025
+"""Gripper opening (0 closed, 1 open) above which something is between the jaws.
+On arm 5B7B008348 closing on nothing read 0.006-0.015 (five misses) and a
+13 mm pen 0.035; the earlier 0.07 (from the simulator) called the held pen a
+miss, and the pick opened and dropped it."""
 DEFAULT_WIDTH_M = 0.04
 MIN_PLAN_WIDTH_M = 0.02
 MAX_PLAN_WIDTH_M = 0.05
