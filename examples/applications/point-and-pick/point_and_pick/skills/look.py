@@ -19,6 +19,8 @@ from point_and_pick.camera_aim import AimLimits, CameraAimer
 from point_and_pick.look_pose import plan_look_pose
 from point_and_pick.skills.arm import (
     CONTACT_SPEED_RAD_S,
+    ROLL_FIRST_RAD,
+    WRIST_ROLL,
     ArmContext,
     Plan,
     Target,
@@ -158,6 +160,12 @@ class LookAt(Skill[LookAtInput]):
                             if how == "turn"
                             else f"move to a look pose: {how} (a turn alone "
                             "doesn't frame it)"
+                            + (
+                                f"; rolls the wrist {change[WRIST_ROLL]:+.0f} deg "
+                                "first, on its own"
+                                if abs(np.radians(change[WRIST_ROLL])) > ROLL_FIRST_RAD
+                                else ""
+                            )
                         ),
                         "speed_rad_s": CONTACT_SPEED_RAD_S,
                         "expected": f"{seen.label} near pixel "
@@ -177,7 +185,7 @@ class LookAt(Skill[LookAtInput]):
         plan = ctx.plans.take(args.plan_id, self.name, key, joints)
         if isinstance(plan, str):
             return SkillResult.error(plan)
-        for step in (ctx.clear_of_table, lambda: ctx.move(plan.payload["joints"])):  # type: ignore[arg-type]
+        for step in (ctx.clear_of_table, lambda: ctx.travel(plan.payload["joints"])):  # type: ignore[arg-type]
             failed = await step()
             if failed is not None:
                 return failed

@@ -36,12 +36,30 @@ class _Joint:
     name: str
     parent_from_joint: Matrix4
     axis: np.ndarray | None
+    limits: tuple[float, float] | None = None
 
 
 class ArmKinematics:
     def __init__(self, chain: list[_Joint], gripper_from_tool: Matrix4) -> None:
         self._chain = chain
         self.gripper_from_tool = gripper_from_tool
+        moving = [joint for joint in chain if joint.axis is not None]
+        self.lower = np.array(
+            [-np.inf if j.limits is None else j.limits[0] for j in moving]
+        )
+        self.upper = np.array(
+            [np.inf if j.limits is None else j.limits[1] for j in moving]
+        )
+        """Joint limits from the URDF (the station's SO-101 profile uses the
+        same; a local profile may be tighter, which the station still refuses)."""
+
+    def inside_limits(
+        self, joints: Sequence[float], margin: float = 0.01
+    ) -> np.ndarray:
+        """`joints` clipped to `margin` inside the URDF limits."""
+        return np.clip(
+            np.asarray(joints, float), self.lower + margin, self.upper - margin
+        )
 
     @classmethod
     def matching(
@@ -92,6 +110,15 @@ def _load_chain(urdf: Path, end_link: str) -> list[_Joint]:
         ]
         axis = element.find("axis")
         moving = element.get("type") in ("revolute", "continuous")
+        limit = element.find("limit")
+        limits = (
+            (float(limit.get("lower")), float(limit.get("upper")))
+            if element.get("type") == "revolute"
+            and limit is not None
+            and limit.get("lower") is not None
+            and limit.get("upper") is not None
+            else None
+        )
         joints_by_child[element.find("child").get("link")] = (
             element.find("parent").get("link"),
             _Joint(
@@ -100,6 +127,7 @@ def _load_chain(urdf: Path, end_link: str) -> list[_Joint]:
                 axis=np.array([float(v) for v in axis.get("xyz").split()])
                 if moving and axis is not None
                 else None,
+                limits=limits,
             ),
         )
     chain, link = [], end_link

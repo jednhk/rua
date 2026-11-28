@@ -162,7 +162,7 @@ class OverviewNTurn(Skill[OverviewInput]):
         if failed is not None:
             return failed
         for step in plan.payload["steps"]:  # type: ignore[union-attr]
-            failed = await ctx.move(step["joints"])
+            failed = await ctx.travel(step["joints"])
             if failed is not None:
                 return SkillResult(
                     {**failed.data, "at_step": step["step"]},
@@ -299,7 +299,7 @@ class TrackNPick(Skill[TrackNPickInput]):
         failed = await ctx.clear_of_table()
         if failed is not None:
             return failed
-        failed = await ctx.move(plan.payload["hover_joints"])  # type: ignore[arg-type]
+        failed = await ctx.travel(plan.payload["hover_joints"])  # type: ignore[arg-type]
         if failed is not None:
             return SkillResult(
                 {**failed.data, "stage_reached": "planned"},

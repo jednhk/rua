@@ -175,4 +175,6 @@ class CameraAimer:
                 self._start[joint] - excursion,
                 self._start[joint] + excursion,
             )
-        return result
+        # ROBOT-SAFETY: and inside the joint limits, or the station refuses
+        # the move (seen: wrist flex 1.675 against 1.658 when aiming low).
+        return self._kinematics.inside_limits(result)

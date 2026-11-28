@@ -464,6 +464,7 @@ send the agent events instead of the agent polling.
 | `context_get` | tool, read only | `fresh` (new listing first, 10-15 s) | items (number, label, side, bearing, age, on screen), activity, likely next, relations, recent events |
 | `gesture_detected` | event to the agent | (sent by the camera loop) | `pointing` with the item pointed at, or `hand_held_out` with a hand close-up; both carry the scene context |
 | `locate` | tool, looks | `target` | in view, box (0-1000), table point in mm, wrist image |
+| `look_at` | tool, moves | `target` (item or label from the scene camera) | turns pan and wrist flex at it, or moves to a look pose; boxes it in both cameras; triangulated centre in mm |
 | `overview_n_turn` | tool, moves | `direction_deg` (robot frame, + = robot's right), `target`, steps | found, turn, wrist image |
 | `track_n_pick_top` | tool, moves | `target`, `grip_height_mm` (optional), `fixed_jaw` | stage reached, grip, gripper opening, held on camera, stage trace |
 | `track_n_pick_side` | tool, moves | `target`, `grip_height_mm`, `fixed_jaw` | as above |
@@ -484,6 +485,10 @@ Safety, in code rather than in the prompt:
 - Moving skills run twice: a dry run (nothing moves; a plan table and a
   `plan_id`), then the real run quoting that plan. A plan is single-use, must
   be under 60 s old, for the same skill and target, with the arm unmoved.
+- Moves to hover and look poses roll the wrist first, on their own, when the
+  roll changes by more than 30 degrees and the tool is high (a combined move
+  with a big roll once tripped). Camera turns stay inside the joint limits
+  from the URDF.
 - Every move is capped at 0.5 rad/s and checked. Tripped, faulted or
   interrupted halts: the remaining calls are skipped and the agent stops.
 - Only RUA's `observe`, `preview_pose` and `stop` are offered next to the

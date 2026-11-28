@@ -58,6 +58,9 @@ LOW_TOOL_M = 0.07
 RISE_TO_M = 0.12
 RISE_TOLERANCE_M = 0.02
 """A tool below LOW_TOOL_M first rises straight up to RISE_TO_M before a skill moves."""
+WRIST_ROLL = 4
+ROLL_FIRST_RAD = np.radians(30)
+"""A travel move that turns wrist roll more than this rolls first, on its own."""
 CONTACT_SPEED_RAD_S = 0.5
 """Speed cap for every skill move (rule R3: at most 0.5 rad/s near contact)."""
 PLAN_FRESH_S = 60.0
@@ -210,6 +213,26 @@ class ArmContext:
                 hint="move the arm to an open pose above the table",
             )
         return await self.move(list(outcome.pose.joints))
+
+    async def travel(self, joints: list[float]) -> SkillResult | None:
+        """Move to a pose away from the table (hover, look): roll first if it's a big roll.
+
+        Look poses can differ by more than half a turn of wrist roll, and in
+        one combined move the roll runs alongside large shoulder and wrist
+        swings (one tripped on wrist roll, blocked mid-move). Rolling alone
+        keeps the fingertips nearly in place, so with the tool high it can't
+        reach anything; then the rest of the move has no roll in it. Only
+        rolls first when the tool is high: low down, `clear_of_table` first."""
+        current = await self.joints()
+        if abs(joints[WRIST_ROLL] - current[WRIST_ROLL]) > ROLL_FIRST_RAD:
+            state = await self.station.arm(self.arm).state()
+            if state.tool is not None and state.tool.position[2] >= LOW_TOOL_M:
+                rolled = list(current)
+                rolled[WRIST_ROLL] = joints[WRIST_ROLL]
+                failed = await self.move(rolled)
+                if failed is not None:
+                    return failed
+        return await self.move(joints)
 
     async def move(self, joints: list[float]) -> SkillResult | None:
         """Move at the capped speed; None if it completed unlimited, else the failure.

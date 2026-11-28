@@ -321,7 +321,7 @@ class _GraspSkill(Skill[GraspInput]):
         ctx = self._ctx
         label = str(payload["label"])
         planned = np.array(payload["grip"], dtype=float)  # type: ignore[arg-type]
-        failed = await ctx.move(payload["hover_joints"])  # type: ignore[arg-type]
+        failed = await ctx.travel(payload["hover_joints"])  # type: ignore[arg-type]
         if failed is not None:
             return _stage(failed, "planned")
         found = await locate(ctx, Target(label=label), rebox=True, triangulate=True)
