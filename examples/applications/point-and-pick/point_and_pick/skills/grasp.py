@@ -70,7 +70,6 @@ CENTRE_TOLERANCE_M = 0.003
 9 mm off, and its fixed jaw, 8 mm clear, pushed the bottle)."""
 SAME_SIZE_RATIO = 0.75
 """A held object keeps its image size; left behind it shrinks to ~0.4 in area."""
-SAME_PLACE_IOU = 0.5
 WIDTH_TOLERANCE_M = 0.008
 MIN_HALF_WIDTH_M = 0.008
 AXIS_ALIGNED = 0.9
@@ -668,9 +667,11 @@ class _GraspSkill(Skill[GraspInput]):
             # pick let go of it. Cut off at the image edge (held close up, it
             # fills the view between the fingers) the boxes can't be compared,
             # so the camera abstains and the gripper's re-close decides.
+            # Size only: a box-overlap test also failed a held 13 mm pen (its
+            # 30 px wide box shifted by half its width) while the gripper
+            # stopped on it at 0.055, and the pick put it back down.
             moved_with_gripper = (
                 _grown(before_lift.box_px, after_lift.box_px) >= SAME_SIZE_RATIO
-                and _overlap(before_lift.box_px, after_lift.box_px) >= SAME_PLACE_IOU
             )
         frame = (
             after_lift.frame
@@ -829,15 +830,6 @@ def _grown(
     a = max(1, (before[2] - before[0]) * (before[3] - before[1]))
     b = max(1, (after[2] - after[0]) * (after[3] - after[1]))
     return b / a
-
-
-def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
-    """Intersection over union of two pixel boxes."""
-    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
-    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
-    inter = width * height
-    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-    return inter / union if union > 0 else 0.0
 
 
 def _silhouette_offset_and_width(

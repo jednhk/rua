@@ -67,6 +67,7 @@ ROLL_FIRST_RAD = np.radians(30)
 """A travel move that turns wrist roll more than this rolls first, on its own."""
 CONTACT_SPEED_RAD_S = 0.5
 CAMERA_INTERLOCK = "A camera the lease requires is unavailable"
+CAMERA_CAPTURE_TRIES = 3
 TRAVEL_SPEED_RAD_S = 1.0
 """Moves with the tool high and away from objects (observe pose, hover, look,
 base turns at the observe pose); everything near an object stays at the
@@ -297,13 +298,19 @@ class ArmContext:
                 # then send once more; a camera that is really down stays
                 # refused.
                 camera_refreshed = True
-                try:
-                    await RobotTools(
-                        self.station, self.lease, self.arm, [self.camera]
-                    ).capture(wait_milliseconds=5000)
-                except Exception as error:
+                tools = RobotTools(self.station, self.lease, self.arm, [self.camera])
+                error: Exception | None = None
+                for _ in range(CAMERA_CAPTURE_TRIES):
+                    try:
+                        await tools.capture(wait_milliseconds=5000)
+                        error = None
+                        break
+                    except Exception as failure:
+                        error = failure
+                if error is not None:
                     return SkillResult.error(
-                        "the wrist camera is unavailable", detail=str(error)
+                        "the wrist camera is unavailable",
+                        detail=f"{type(error).__name__}: {error}",
                     )
                 continue
             match = OUT_OF_RANGE.search(result.detail or "")
