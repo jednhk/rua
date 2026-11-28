@@ -127,10 +127,23 @@ measurements. Keep it current when behaviour changes.
   off, too loose to grasp blind. Hover from depth, centre with the wrist
   camera, then descend.
 
+- **Agent skills (`point_and_pick/skills/`).** Actions are skills: pydantic
+  input, structured result, offered as `RobotToolSpec`. `SkillRouter` merges them
+  with RUA tools, because `RobotTools.execute` only runs native tools. It exposes
+  only `observe`, `preview_pose` and `stop`, and it is passed straight to RUA's
+  `OpenAIRobotTools`. Moving skills need a fresh, single-use `plan_id` from a dry
+  run (60 s, same target, arm unmoved). Gestures are events to the agent, which
+  decides give/take itself: one model call, not two. Turn directions are
+  robot-frame degrees, + = robot's right, posed in Cartesian terms so joint signs
+  don't matter. Scene-camera bearings are not robot directions until that camera
+  is calibrated.
+
 ### Plan
 
 1. Test the laptop features on real hands: shape-aware give, take, activity.
-2. With the arm: `find_target.py --dry-run`, then live sweeps.
+2. With the arm: `find_target.py --dry-run`, then live sweeps; tune
+   `overview_pose.py`; `agent_arm.py` dry runs, then `locate`, `overview_n_turn`
+   and `track_n_pick` to hover.
 3. Depth scene camera (model to confirm): camera source with depth, 3D items
    and pointing line, calibration to robot coordinates.
 4. Grasp: hover, wrist-camera centring (`CameraAimer` aimed at the object),

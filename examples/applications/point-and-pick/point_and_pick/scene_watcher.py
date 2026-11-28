@@ -69,6 +69,7 @@ class SceneWatcher:
         self._answers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="answer")
         self._listing: _Listing | None = None
         self._last_started = -float("inf")
+        self._wanted = False
         self._snapshots: deque[tuple[float, NDArray[np.uint8]]] = deque(
             maxlen=KEPT_SNAPSHOTS
         )
@@ -86,10 +87,8 @@ class SceneWatcher:
         frame plus an earlier snapshot if none is running and it's time."""
         if not self._snapshots or captured - self._snapshots[-1][0] >= SNAPSHOT_EVERY_S:
             self._snapshots.append((captured, image.copy()))
-        if (
-            self._listing is not None
-            or time.time() - self._last_started < self._interval_s
-        ):
+        due = self._wanted or time.time() - self._last_started >= self._interval_s
+        if self._listing is not None or not due:
             return
         earlier = next(
             (
@@ -102,6 +101,7 @@ class SceneWatcher:
         if earlier is None:  # just started: wait for a photo old enough to compare
             return
         self._last_started = time.time()
+        self._wanted = False
         frame = image.copy()
         context = self.memory.context(time.time())
         pose = np.eye(4) if world_from_camera is None else world_from_camera
@@ -163,6 +163,10 @@ class SceneWatcher:
             activity=changed_activity,
             listing_frame=listing_frame,
         )
+
+    def request_listing(self) -> None:
+        """Start a listing at the next frame, without waiting for the interval."""
+        self._wanted = True
 
     def decide_intent(
         self, hand_crop: NDArray[np.uint8], full_view: NDArray[np.uint8]

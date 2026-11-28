@@ -91,6 +91,8 @@ from point_and_pick.scene_watcher import (
     SceneWatcher,
     draw_memory,
 )
+from point_and_pick.skills.context_get import scene_context
+from point_and_pick.skills.events import AgentEvent, EventQueue
 from point_and_pick.wrist_camera import WristCameraCalibration
 
 from hebbian_rua.client.environment import load_environment
@@ -169,7 +171,7 @@ def main(
         smooth=smooth,
     )
     finder = ObjectFinder(provider, model)
-    session: _Session | None = None
+    session: LaptopSession | None = None
     print("Point at something the camera can see. Q in the window to quit.")
     if scene:
         print("Type a question about the objects here and press Enter at any time.")
@@ -177,7 +179,7 @@ def main(
         for image, captured in camera.frames():
             if session is None:
                 height, width = image.shape[:2]
-                session = _Session(
+                session = LaptopSession(
                     calibration=estimated_calibration(width, height, hfov_deg),
                     detector=detector,
                     finder=finder,
@@ -197,7 +199,7 @@ def main(
         cv2.destroyAllWindows()
 
 
-class _Session:
+class LaptopSession:
     """Per-frame work: scene memory, pointing, optional tracking, drawing."""
 
     def __init__(
@@ -209,8 +211,13 @@ class _Session:
         scene_interval_s: float,
         ask: bool,
         box_tracker: BoxTracker | None,
+        events: EventQueue | None = None,
     ) -> None:
+        """With `events`, gestures are published for an agent to decide on
+        (see agent_laptop.py) instead of being decided here."""
         self.calibration = calibration
+        self.events = events
+        self.agent_note: tuple[str, float] | None = None
         self.finder = finder
         self.ask = ask
         self.box_tracker = box_tracker
@@ -255,6 +262,8 @@ class _Session:
         self.tracker.annotate(shown, frame)
         self._track(image, shown)
         self._draw_intent(shown, now)
+        if self.agent_note is not None and now - self.agent_note[1] < INTENT_SECONDS:
+            put_status(shown, f"agent: {self.agent_note[0]}"[:110], row=4)
         held = self.steady.held_seconds(captured)
         scene_note = (
             ""
@@ -271,6 +280,10 @@ class _Session:
         if self.result is not None and time.time() - self.result[1] < RESULT_SECONDS:
             return self.result[0]
         return shown
+
+    def show_agent_note(self, text: str) -> None:
+        """Show the agent's latest reply on screen (call from any thread)."""
+        self.agent_note = (text, time.time())
 
     def close(self) -> None:
         if self.watcher is not None:
@@ -334,6 +347,25 @@ class _Session:
         x1, y1, x2, y2 = hand_box(hand)
         height, width = image.shape[:2]
         crop = image[max(0, y1) : min(height, y2), max(0, x1) : min(width, x2)]
+        if crop.size and self.events is not None:
+            self.events.publish(
+                AgentEvent(
+                    "gesture_detected",
+                    {
+                        "gesture": "hand_held_out",
+                        "hand_pose": str(pose),
+                        "palm": facing,
+                        "scene": scene_context(self.watcher.memory, now),
+                    },
+                    images={
+                        "hand_closeup": _jpeg(_at_least(crop, 640)),
+                        "scene_camera": _jpeg(image),
+                    },
+                )
+            )
+            print(f"Hand held still ({pose}, palm {facing}); sent to the agent.")
+            self.decided_pose = pose
+            return
         if crop.size and self.watcher.decide_intent(crop, image):
             print(f"Hand held still ({pose}, palm {facing}); asking what it wants...")
             self.decided_pose = pose
@@ -381,6 +413,25 @@ class _Session:
         self.result = (shown, time.time())
         if found is not None and self.watcher is not None:
             self.watcher.memory.note(f"person pointed at {found.label}", time.time())
+        if found is not None and self.events is not None and self.watcher is not None:
+            item = next(
+                (i for i in self.watcher.memory.visible() if i.box_px == found.box_px),
+                None,
+            )
+            self.events.publish(
+                AgentEvent(
+                    "gesture_detected",
+                    {
+                        "gesture": "pointing",
+                        "pointed_at": {
+                            "item": item.number if item is not None else None,
+                            "label": found.label,
+                        },
+                        "scene": scene_context(self.watcher.memory, now),
+                    },
+                    images={"scene_camera": _jpeg(shown)},
+                )
+            )
         if found is not None and self.box_tracker is not None:
             self.tracked_label = _start_tracking(
                 self.box_tracker, (image, found), image
@@ -471,3 +522,18 @@ def _save(
 
 if __name__ == "__main__":
     command_line()
+
+
+def _jpeg(image: NDArray[np.uint8]) -> bytes:
+    ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise RuntimeError("could not encode the image")
+    return encoded.tobytes()
+
+
+def _at_least(image: NDArray[np.uint8], size_px: int) -> NDArray[np.uint8]:
+    """Enlarge a small crop so the model sees the hand's shape clearly."""
+    scale = size_px / max(image.shape[:2])
+    if scale <= 1:
+        return image
+    return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)

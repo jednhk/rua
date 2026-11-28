@@ -38,6 +38,19 @@ Answer in JSON with:
   normalized to 0-1000 of the image height or width ([0, 0, 0, 0] if not found)
 """
 
+NAMED_INSTRUCTIONS = """\
+You see an image from a camera on a robot arm's wrist. Find the single physical
+object that best matches the description given. Ignore the robot's own grey
+gripper fingers, the table surface, shadows and people. Only say found if the
+object is really in view: a similar object of another kind or colour is not it.
+
+Answer in JSON with:
+- found: true if the described object is in view, else false
+- label: a few words naming the object you found (empty if not found)
+- box_2d: [ymin, xmin, ymax, xmax] of a tight box around that object, each
+  normalized to 0-1000 of the image height or width ([0, 0, 0, 0] if not found)
+"""
+
 BOX_SCHEMA = {
     "type": "object",
     "properties": {
@@ -306,6 +319,28 @@ class ObjectFinder:
         height, width = image_bgr.shape[:2]
         found, reason = _parse(raw, width, height, target_pixel)
         return FinderAnswer(found=found, reason=reason, seconds=seconds, raw=raw)
+
+    async def find_named(
+        self, image_bgr: NDArray[np.uint8], description: str
+    ) -> FinderAnswer:
+        """Box the object matching `description` ("black water bottle"), if in view."""
+        started = time.perf_counter()
+        raw = await self._ask(
+            NAMED_INSTRUCTIONS,
+            [(f"Find: {description}", encode_jpeg(image_bgr))],
+            BOX_SCHEMA,
+            "named_object",
+        )
+        seconds = time.perf_counter() - started
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return FinderAnswer(None, "the model's answer was not JSON", seconds, raw)
+        if not data.get("found"):
+            return FinderAnswer(None, "the model did not see it", seconds, raw)
+        height, width = image_bgr.shape[:2]
+        found, reason = _parse_box(data, width, height)
+        return FinderAnswer(found, reason, seconds, raw)
 
     async def find_along_line(self, images_bgr: list[NDArray[np.uint8]]) -> LineAnswer:
         """Pick the first object along a drawn pointing line across sweep photos."""

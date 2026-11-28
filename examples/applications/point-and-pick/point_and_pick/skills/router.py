@@ -1,0 +1,117 @@
+"""One tool list for the agent: Point and Pick skills plus selected RUA robot tools.
+
+`RobotTools.execute` only runs RUA's own tools (it sends every call to the
+station by name), so mixing in skills needs a router. `SkillRouter` offers the
+same three members RUA's provider adapters use (`tools`, `observe`,
+`execute`), so it can be passed straight to `OpenAIRobotTools` (or the
+Anthropic and Gemini adapters) in place of a `RobotTools`.
+
+Calls run one after another, in the order the model gave them, and the first
+call that halts (a trip, fault or interruption) stops the rest: they are
+returned as skipped. By default only RUA's read-only tools and `stop` are
+offered, so every motion goes through a skill and its dry-run check.
+"""
+
+import asyncio
+from collections.abc import Collection, Mapping, Sequence
+
+from hebbian_rua import RobotToolCall, RobotToolResult, RobotTools, RobotToolSpec
+from hebbian_rua.client.llm.types import RobotObservation
+from point_and_pick.skills.base import Skill, SkillResult
+
+DEFAULT_ROBOT_TOOLS = frozenset({"observe", "preview_pose", "stop"})
+"""RUA tools offered alongside the skills: look, check a pose, stop."""
+
+
+class SkillRouter:
+    def __init__(
+        self,
+        skills: Sequence[Skill],
+        robot: RobotTools | None = None,
+        robot_tools: Collection[str] = DEFAULT_ROBOT_TOOLS,
+    ) -> None:
+        self._skills = {skill.name: skill for skill in skills}
+        self.robot = robot
+        self._robot_tools = set(robot_tools) if robot is not None else set()
+        clash = self._skills.keys() & self._robot_tools
+        if clash:
+            raise ValueError(f"Skill names clash with robot tools: {sorted(clash)}")
+        self._motion = asyncio.Lock()
+
+    @property
+    def tools(self) -> list[RobotToolSpec]:
+        robot = (
+            [t for t in self.robot.tools if t.name in self._robot_tools]
+            if self.robot is not None
+            else []
+        )
+        return robot + [skill.spec for skill in self._skills.values()]
+
+    async def observe(self) -> RobotObservation:
+        if self.robot is None:
+            return RobotObservation(text="No robot connected.", data=None)
+        return await self.robot.observe()
+
+    async def execute(
+        self,
+        calls: Sequence[RobotToolCall],
+        wrap: object = None,
+        *,
+        expected_revision: int | None = None,
+        expected_revisions: Mapping[str, int] | None = None,
+    ) -> list[RobotToolResult]:
+        """Run the calls in order; after a halt, skip the rest."""
+        results: list[RobotToolResult] = []
+        halted = False
+        for call in calls:
+            if halted:
+                results.append(
+                    _result(call, SkillResult.error("skipped: an earlier call halted"))
+                )
+                continue
+            if call.name in self._skills:
+                result = _result(call, await self._run_skill(call))
+            elif call.name in self._robot_tools and self.robot is not None:
+                (result,) = await self.robot.execute(
+                    [call],
+                    expected_revision=expected_revision,
+                    expected_revisions=expected_revisions,
+                )
+            else:
+                result = _result(
+                    call,
+                    SkillResult.error(
+                        f"unknown tool {call.name!r}",
+                        available=[t.name for t in self.tools],
+                    ),
+                )
+            halted = result.halt or result.interrupted
+            results.append(result)
+        return results
+
+    async def _run_skill(self, call: RobotToolCall) -> SkillResult:
+        skill = self._skills[call.name]
+        try:
+            if skill.moves_arm:
+                async with self._motion:
+                    return await skill.call(call.arguments)
+            return await skill.call(call.arguments)
+        except Exception as error:  # report, don't crash the agent loop
+            # Uncertain whether a motion skill moved the arm: stop and inspect.
+            return SkillResult(
+                {"error": f"{type(error).__name__}: {error}"},
+                is_error=True,
+                halt=skill.moves_arm,
+            )
+
+
+def _result(call: RobotToolCall, result: SkillResult) -> RobotToolResult:
+    return RobotToolResult(
+        call=call,
+        text=result.text,
+        is_error=result.is_error,
+        halt=result.halt,
+        interrupted=result.interrupted,
+        data=result.data,
+        cameras=result.cameras,
+    )

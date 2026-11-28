@@ -10,13 +10,18 @@ uses it to fill the gaps.
 
 | Part | Status | Script |
 | --- | --- | --- |
-| Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `calibrate_wrist_camera.py` |
+| Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `agent_laptop.py`, `agent_arm.py` | Run the agent on the laptop camera, or on the arm with typed requests |
+| `point_and_pick/skills/` | Skills (`base`), the router joining them with RUA tools, events, the agent loop, `context_get`, arm skills (`arm`, `motion`) |
+| `point_and_pick/overview_pose.py` | The raised, tilted-up look pose for `overview_n_turn` (first version, to tune) |
+| `calibrate_wrist_camera.py` |
 | Camera follows your hand, with Kalman prediction | Works on the arm | `track_hand.py` |
 | Pointing gesture and 3D pointing line | Works | `point_to_table.py` |
 | Point along a line; the arm looks along it, the model boxes the first object | Built; not yet run end to end on the arm | `find_target.py` |
 | Scene memory: objects by direction, relations, your activity, questions | Works on the laptop camera | `laptop_pointing.py` |
 | Hand-over decisions (open palm means give, held object means take) | Decision only; nothing moves yet | `laptop_pointing.py` |
 | Box tracking (OpenCV ViT) | On hold; `--track` | `laptop_pointing.py` |
+| Agent with skills (`context_get`, gesture events) on the laptop | Works; tested live with `gpt-6-luna` | `agent_laptop.py` |
+| Agent arm skills (`locate`, `overview_n_turn`, `track_n_pick` to hover) | Built; dry-run gate tested with a fake arm; untested on the arm | `agent_arm.py` |
 | Grasping the chosen object | Not built yet | |
 
 Next steps: a depth scene camera for 3D object positions and pointing, the
@@ -440,6 +445,42 @@ one. A high tracking threshold makes it drop tracking and re-detect from
 scratch, and each re-detection makes the landmarks jump. `laptop_pointing.py`
 has `--no-smooth`, `--detection-confidence` and `--tracking-confidence` to
 compare.
+
+## Agent skills
+
+An agent (a model with tools) decides what to do; the skills do it. Each skill
+has a typed input and a structured result, offered in RUA's own tool format, so
+the agent sees the skills and RUA's robot tools in one list. The camera loops
+send the agent events instead of the agent polling.
+
+| Name | Kind | In | Out |
+| --- | --- | --- | --- |
+| `context_get` | tool, read only | `fresh` (new listing first, 10-15 s) | items (number, label, side, bearing, age, on screen), activity, likely next, relations, recent events |
+| `gesture_detected` | event to the agent | (sent by the camera loop) | `pointing` with the item pointed at, or `hand_held_out` with a hand close-up; both carry the scene context |
+| `locate` | tool, looks | `target` | in view, box (0-1000), table point in mm, wrist image |
+| `overview_n_turn` | tool, moves | `direction_deg` (robot frame, + = robot's right), `target`, steps | found, turn, wrist image |
+| `track_n_pick` | tool, moves | `target` | stage reached, located box; stops at the hover pose for now |
+
+A target is one of `{"item": 3}`, `{"label": "black bottle"}` or
+`{"box": [ymin, xmin, ymax, xmax], "camera": "wrist"}`. Scene-camera boxes are
+refused until that camera is calibrated to the robot.
+
+Safety, in code rather than in the prompt:
+- Moving skills run twice: a dry run (nothing moves; a plan table and a
+  `plan_id`), then the real run quoting that plan. A plan is single-use, must
+  be under 60 s old, for the same skill and target, with the arm unmoved.
+- Every move is capped at 0.5 rad/s and checked. Tripped, faulted or
+  interrupted halts: the remaining calls are skipped and the agent stops.
+- Only RUA's `observe`, `preview_pose` and `stop` are offered next to the
+  skills, so every motion goes through a skill.
+- Give and take are decisions only; nothing moves toward a person.
+
+Run it:
+- `agent_laptop.py`: laptop camera, no robot. Point or hold a hand out still;
+  the agent's reply is printed and shown on screen.
+- `agent_arm.py`: the arm, typed requests ("look left for a cup", "find the
+  black bottle"). Untested on the arm; tune `point_and_pick/overview_pose.py`
+  (the raised, tilted-up pose) first.
 
 ## Code layout
 
