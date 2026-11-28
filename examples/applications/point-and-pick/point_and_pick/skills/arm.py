@@ -27,7 +27,7 @@ import cv2
 import numpy as np
 from pydantic import Field, model_validator
 
-from hebbian_rua import StationClient
+from hebbian_rua import RobotTools, StationClient
 from hebbian_rua.client.contract.station_api import (
     ProjectedPoseOutcome,
     QuaternionOrientation,
@@ -66,6 +66,7 @@ WRIST_ROLL = 4
 ROLL_FIRST_RAD = np.radians(30)
 """A travel move that turns wrist roll more than this rolls first, on its own."""
 CONTACT_SPEED_RAD_S = 0.5
+CAMERA_INTERLOCK = "A camera the lease requires is unavailable"
 TRAVEL_SPEED_RAD_S = 1.0
 """Moves with the tool high and away from objects (observe pose, hover, look,
 base turns at the observe pose); everything near an object stays at the
@@ -278,10 +279,33 @@ class ArmContext:
         from the refusal and, only if the joint is within NUDGE_LIMIT_RAD of
         it, moves that joint just inside and sends once more."""
         targets = list(joints)
-        for _ in range(len(targets) + 1):
+        camera_refreshed = False
+        for _ in range(len(targets) + 2):
             result = await self.lease.arm(self.arm).move_to_joints(
                 targets, max_joint_speed=min(max_speed_rad_s, TRAVEL_SPEED_RAD_S)
             )
+            if (
+                result.outcome is ResultOutcome.REJECTED
+                and CAMERA_INTERLOCK in (result.detail or "")
+                and not camera_refreshed
+            ):
+                # The station marks a required camera unavailable if it ever
+                # misses a frame (e.g. while the lease starts) and clears the
+                # mark only on a successful observation capture, which these
+                # skills never made: every move stayed refused with the camera
+                # streaming fine. Capture one (waits up to 5 s for a frame),
+                # then send once more; a camera that is really down stays
+                # refused.
+                camera_refreshed = True
+                try:
+                    await RobotTools(
+                        self.station, self.lease, self.arm, [self.camera]
+                    ).capture(wait_milliseconds=5000)
+                except Exception as error:
+                    return SkillResult.error(
+                        "the wrist camera is unavailable", detail=str(error)
+                    )
+                continue
             match = OUT_OF_RANGE.search(result.detail or "")
             if result.outcome is not ResultOutcome.REJECTED or match is None:
                 return check_move(result)
