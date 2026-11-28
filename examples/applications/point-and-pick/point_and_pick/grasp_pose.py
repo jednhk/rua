@@ -13,6 +13,8 @@ What the simulator showed about the SO-101 gripper and arm:
   object goes against the fixed jaw, not centred on the tool point, and the
   gripper opens only as far as the object needs (opened wide, the jaw landed
   on top of a 30 mm block instead of beside it).
+- A side grasp goes in past the object's centre (SIDE_DEPTH_FRACTION): the
+  moving jaw must close on the far half, opposite the fixed jaw.
 - The gripper stops at first contact, so it doesn't push the object across a
   gap onto the fixed jaw: before closing, the hand slides PRESS_M past touching.
 - Jaws close sideways (horizontal, across the approach): that is the width the
@@ -57,6 +59,14 @@ FIXED_JAW_SIDES = (1.0, -1.0)
 FIXED_JAW_INNER_FACE_M = 0.005
 JAW_CLEARANCE_M = 0.008
 """Gap left between the object and the fixed jaw on the way in."""
+SIDE_DEPTH_FRACTION = 0.6
+SIDE_DEPTH_MIN_M = 0.008
+"""A side grasp puts the fingertips this share of the half width past the
+object's centre (horizontally, along the heading), and at least the minimum.
+With the tips at the centre the moving jaw met a 50 mm bottle behind its
+centre, pushing it forward, about 50 degrees off opposing the fixed jaw, and
+on the lift it squeezed out past the tips; 8-22 mm deeper held it (MuJoCo,
+same plan, object moved back)."""
 PRESS_M = 0.004
 """How far past touching the fixed jaw is pressed against the object."""
 CLOSED_GAP_M = 0.010
@@ -100,6 +110,10 @@ class GraspPlan:
     """Joints with the fixed jaw pressed against the object."""
     lift: list[float]
     """Joints LIFT_M straight up from the pressed pose."""
+    retreat: list[float] | None
+    """Joints PRE_GRASP_M back along the approach from the lift pose, if
+    reachable: where to go after a miss or a slip, so the next move doesn't
+    start beside the object (one swept through a bottle's top from there)."""
     pre_grasp_m: np.ndarray
     opening: float
     """How far to open (0-1): enough for the object, no more."""
@@ -168,10 +182,18 @@ def approach_direction(point_m: np.ndarray, tilt_deg: float) -> np.ndarray:
     )
 
 
-def opening_for(width_m: float) -> float:
-    """Gripper opening (0-1) that clears an object `width_m` wide on both sides."""
+def opening_for(width_m: float, behind_tips_m: float = 0.0) -> float:
+    """Gripper opening (0-1) that clears an object `width_m` wide on both sides,
+    `behind_tips_m` back from the fingertips towards the palm.
+
+    The moving jaw turns about a pivot near the palm, so the gap narrows from
+    the tips back (GAP_PER_RAD_M is the lever at the tips). A side grasp puts
+    the tips at the object's centre, so its near half sits up to a half width
+    behind them: opened for the tips, the jaw met a 50 mm bottle's near face on
+    the way in and pushed it over."""
     gap_m = width_m + JAW_CLEARANCE_M + OPEN_MARGIN_M
-    angle = (gap_m - CLOSED_GAP_M) / GAP_PER_RAD_M
+    lever_m = max(GAP_PER_RAD_M - behind_tips_m, GAP_PER_RAD_M / 2)
+    angle = (gap_m - CLOSED_GAP_M) / lever_m
     return float(np.clip(angle / OPEN_ANGLE_RAD, MIN_OPENING, 1.0))
 
 
@@ -201,8 +223,17 @@ async def plan_grasp(
         # The grip point's own heading sets the sideways direction, which sets
         # the grip point: a few rounds settle it.
         grip_m = object_m
+        depth = (
+            max(SIDE_DEPTH_FRACTION * half_width_m, SIDE_DEPTH_MIN_M)
+            if kind == "side"
+            else 0.0
+        )
         for _ in range(3):
-            grip_m = object_m + side * sideways_unit(grip_m) * offset
+            grip_m = (
+                object_m
+                + side * sideways_unit(grip_m) * offset
+                + heading_from_pan_axis(grip_m) * depth
+            )
         closing = side * sideways_unit(grip_m)
         approach = approach_direction(grip_m, tilt)
         steps = round(PRE_GRASP_M / STEP_M)
@@ -227,11 +258,15 @@ async def plan_grasp(
         # Turn the wrist higher up if the arm reaches there; else at the
         # pre-grasp pose (straight down, 17 cm up is out of reach).
         transit_point = points[0] + np.array([0.0, 0.0, TRANSIT_UP_M])
-        (transit,) = await _solve(
+        retreat_point = lift_point - approach * PRE_GRASP_M
+        transit, retreat = await _solve(
             station,
             arm,
-            [(transit_point, tool_rotation(transit_point, tilt, side))],
-            [False],
+            [
+                (transit_point, tool_rotation(transit_point, tilt, side)),
+                (retreat_point, tool_rotation(retreat_point, tilt, side)),
+            ],
+            [False, False],
         )
         return GraspPlan(
             kind=kind,
@@ -243,8 +278,11 @@ async def plan_grasp(
             path=joints[:-2],
             press=joints[-2],
             lift=joints[-1],
+            retreat=retreat,
             pre_grasp_m=points[0],
-            opening=opening_for(2 * half_width_m),
+            opening=opening_for(
+                2 * half_width_m, half_width_m if kind == "side" else 0.0
+            ),
         )
     tilts = TILTS_DEG[kind]
     return (

@@ -22,6 +22,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
+import cv2
 import numpy as np
 from pydantic import Field, model_validator
 
@@ -41,6 +42,7 @@ from point_and_pick.scene_camera import (
 )
 from point_and_pick.scene_camera import triangulate as triangulate_rays
 from point_and_pick.scene_memory import SceneMemory
+from point_and_pick.silhouette import object_mask
 from point_and_pick.skills.base import SkillInput, SkillResult
 from point_and_pick.station_frames import (
     PosedFrame,
@@ -322,10 +324,34 @@ class Located:
         )
 
     @property
+    def both_views_agree(self) -> bool:
+        """The wrist and scene cameras put it on the table within
+        MAX_VIEW_DISAGREEMENT_M of each other."""
+        return (
+            self.table_point_m is not None
+            and self.scene_point_m is not None
+            and float(np.linalg.norm(self.table_point_m[:2] - self.scene_point_m[:2]))
+            <= MAX_VIEW_DISAGREEMENT_M
+        )
+
+    @property
     def best_point_m(self) -> np.ndarray | None:
-        """Where it stands on the table: triangulated if the views agree, else
-        the scene camera's estimate (2-7 mm off in the simulator), else the
-        wrist camera's (from a low view it was once 106 mm off)."""
+        """Where it stands on the table.
+
+        Best: the mean of the wrist and scene cameras' own estimates when they
+        agree. They look from opposite sides, so their errors from the
+        object's size (which push each estimate away from its camera) largely
+        cancel: on a 160 mm bottle, the mean was within 8 mm in x over four
+        views, where either alone was up to 21 mm off and triangulating the
+        two box centres up to 27 mm (each box's centre is a different point
+        on a tall object). Then the triangulated point if the views agree,
+        the scene camera's (2-7 mm off in the simulator on low objects), and
+        last the wrist camera's (from a low view it was once 106 mm off)."""
+        if self.both_views_agree:
+            assert self.table_point_m is not None
+            assert self.scene_point_m is not None
+            mean = (self.table_point_m + self.scene_point_m) / 2
+            return np.array([mean[0], mean[1], 0.0])
         if self.triangulation_agrees:
             assert self.triangulated_m is not None
             return np.array([self.triangulated_m[0], self.triangulated_m[1], 0.0])
@@ -437,7 +463,7 @@ async def locate(
         round(y2 / height * 1000),
         round(x2 / width * 1000),
     ]
-    geometry = object_geometry(ctx.calibration, frame.tool, box)
+    geometry = object_geometry(ctx.calibration, frame.tool, box, frame.image_bgr)
     found = Located(label, box, box_2d, geometry[0], frame, geometry[1], geometry[2])
     if triangulate and ctx.scene is not None:
         seen = await find_in_scene(ctx, label)
@@ -482,7 +508,7 @@ async def find_in_scene(ctx: ArmContext, description: str) -> SceneSighting | st
     if tighter.found is not None:
         box = tighter.found.box_px
     camera = ctx.scene.camera
-    point, _, height = object_geometry(camera.calibration, FIXED_POSE, box)
+    point, _, height = object_geometry(camera.calibration, FIXED_POSE, box, image)
     return SceneSighting(
         answer.found.label,
         box,
@@ -497,6 +523,7 @@ def object_geometry(
     calibration: WristCameraCalibration,
     tool: ToolPose,
     box: tuple[int, int, int, int],
+    image_bgr: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, float | None, float | None]:
     """The object's centre on the table (robot frame), its width and its height,
     from its box in a camera's image taken at `tool` (a fixed scene camera:
@@ -512,6 +539,11 @@ def object_geometry(
 
     The height: walk from the centre the other way (world-up) to the box edge,
     and see where that pixel's line of sight passes the object's far side.
+
+    With the image, the width is also read from the object's outline (the
+    smaller is used): a bottle leaning across the image widens its box, and
+    the box's width put a 50 mm bottle 8-14 mm too far from the camera (the
+    half-width step overshot).
     """
     x1, y1, x2, y2 = box
     centre = np.array([(x1 + x2) / 2, (y1 + y2) / 2])
@@ -537,6 +569,9 @@ def object_geometry(
     # The object's width across the line of sight, from the box's extent
     # perpendicular to world-down in the image.
     across = abs(down[1]) * (x2 - x1) + abs(down[0]) * (y2 - y1)
+    if image_bgr is not None:
+        outline = _outline_width(image_bgr, box)
+        across = across if outline is None else min(across, outline)
     focal_px = float(calibration.intrinsics.camera_matrix[0, 0])
     half_width_m = min(
         across / 2 / focal_px * float(np.linalg.norm(base - origin)), MAX_HALF_WIDTH_M
@@ -550,6 +585,25 @@ def object_geometry(
     ray_origin, ray = calibration.pixel_ray_in_world(tool, tuple(top_pixel))
     height = _height_where_ray_passes(ray_origin, ray, centre_m + half_width_m * away)
     return centre_m, 2 * half_width_m, height
+
+
+def _outline_width(
+    image_bgr: np.ndarray, box: tuple[int, int, int, int]
+) -> float | None:
+    """The object's width in pixels across its own image axis: the short side
+    of the smallest rectangle around its outline. Unlike the box, it doesn't
+    grow when an upright bottle leans across the image (186 px box, 113 px
+    outline). None if the outline is unclear."""
+    mask = object_mask(image_bgr, box)
+    if mask is None:
+        return None
+    contours, _ = cv2.findContours(
+        mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not contours:
+        return None
+    _, (width, height), _ = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+    return float(min(width, height)) or None
 
 
 def _to_box_edge(

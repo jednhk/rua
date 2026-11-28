@@ -26,7 +26,7 @@ scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 | Agent with skills (`context_get`, gesture events) on the laptop | Works; tested live with `gpt-6-luna` | `agent_laptop.py` |
 | Agent on the arm: `context_get` (scene camera), `locate`, `overview_n_turn` | Works in the simulator; untested on the arm | `agent_arm.py` |
 | Top pick (`track_n_pick_top`) | Lifted a block in the simulator, guided by the wrist camera; objects turned on the table not handled yet | `agent_arm.py` |
-| Side pick (`track_n_pick_side`) | Plans, but trips on the way in (stops safely); not working yet | `agent_arm.py` |
+| Side pick (`track_n_pick_side`) | In the simulator it now goes in clean, closes and lifts a bottle (2 of the last 4 runs; 1 failed from a 25 mm position error, reported as a slip), but the bottle drops within about 2 s of the lift; not working yet | `agent_arm.py` |
 | Placing | Not built yet | |
 
 Next steps: the side pick, turned objects, scene camera calibrated to the

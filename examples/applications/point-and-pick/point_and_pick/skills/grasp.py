@@ -38,6 +38,7 @@ from point_and_pick.grasp_pose import (
     sideways_unit,
 )
 from point_and_pick.look_pose import plan_look_pose
+from point_and_pick.silhouette import object_mask, span_on_row
 from point_and_pick.skills.arm import (
     CONTACT_SPEED_RAD_S,
     HALT_OUTCOMES,
@@ -45,6 +46,7 @@ from point_and_pick.skills.arm import (
     Located,
     Plan,
     Target,
+    check_move,
     locate,
 )
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
@@ -53,8 +55,9 @@ from point_and_pick.station_frames import PosedFrame
 
 REFINE_LIMIT_M = 0.04
 """Largest correction to the object's position after hovering or centring."""
-CENTRE_TOLERANCE_M = 0.006
-"""Sideways offsets smaller than this are left alone."""
+CENTRE_TOLERANCE_M = 0.003
+"""Sideways offsets smaller than this are left alone (6 mm left a side grasp
+9 mm off, and its fixed jaw, 8 mm clear, pushed the bottle)."""
 SAME_SIZE_RATIO = 0.75
 """A held object keeps its image size; left behind it shrinks to ~0.4 in area."""
 SAME_PLACE_IOU = 0.5
@@ -63,6 +66,9 @@ MIN_HALF_WIDTH_M = 0.008
 AXIS_ALIGNED = 0.9
 """The closing line must be this close to an image axis to measure width."""
 """Width changes smaller than this don't re-plan."""
+OPEN_CHECK_ABOVE = 0.2
+OPEN_SHORTFALL = 0.1
+"""An opening above OPEN_CHECK_ABOVE must get within OPEN_SHORTFALL of its target."""
 HELD_MIN_OPENING = 0.07
 """Gripper opening (0 closed, 1 open) above which something is between the jaws."""
 OPEN_ANGLE_RAD = 1.5
@@ -298,6 +304,11 @@ class _GraspSkill(Skill[GraspInput]):
             return _stage(failed, "closed_on_object")
         lifted = await self._check_held(label, before_lift)
         if isinstance(lifted, SkillResult):
+            if not lifted.halt:
+                # Slipped: let go and pull back, clear of it.
+                await _gripper(ctx, grasp.opening)
+                if grasp.retreat is not None:
+                    await ctx.move(grasp.retreat)
             return lifted
         held, moved_with_gripper, frame = lifted
         return SkillResult(
@@ -335,17 +346,13 @@ class _GraspSkill(Skill[GraspInput]):
         if mismatch is not None:
             return mismatch
         grip = planned
-        if found.best_point_m is not None and not found.cut_off:
+        if not found.cut_off:
             # The closer view also gives a better height, unless the agent chose.
             height = planned[2]
             if args.grip_height_mm is None and found.best_height_m is not None:
                 closer = self._grip_height(args, found)
                 height = closer if isinstance(closer, float) else height
-            # Average the two views: either can be ~10 mm off (from the hover
-            # pose a block once read 11 mm off where the first view was 1 mm).
-            refined = (
-                _with_height(found.best_point_m, height) + _with_height(planned, height)
-            ) / 2
+            refined = _with_height(_hover_estimate(found, planned), height)
             if np.linalg.norm(refined - planned) > REFINE_LIMIT_M:
                 return SkillResult.error(
                     "from closer up it is "
@@ -485,9 +492,11 @@ class _GraspSkill(Skill[GraspInput]):
         which is also the jaws' closing line, so the width is the one that
         matters. From here the camera is close and looks along the approach:
         the best view of that width (from the hover pose a 40 mm block read
-        as 70 mm, which would leave the fixed jaw short of it)."""
+        as 70 mm, which would leave the fixed jaw short of it). Both come from
+        the object's outline on the grip point's row (`silhouette.py`), not
+        the box: close up a bottle's nearer top widens and skews the box."""
         found = await locate(self._ctx, Target(label=label), rebox=True)
-        if isinstance(found, str) or found.cut_off:
+        if isinstance(found, str):
             return None
         unit = sideways_unit(grasp.object_m)
         pixels = self._ctx.calibration.project_world_points(
@@ -497,9 +506,19 @@ class _GraspSkill(Skill[GraspInput]):
         pixels_per_cm = float(np.linalg.norm(per_cm))
         if pixels_per_cm < 1.0:
             return None
+        along = per_cm / pixels_per_cm
+        measured = _silhouette_offset_and_width(found, pixels[0], along)
+        if measured is not None:
+            centre_px, width_px = measured
+            return (
+                float(centre_px - pixels[0] @ along) / pixels_per_cm * 0.01,
+                None if width_px is None else width_px / pixels_per_cm * 0.01,
+            )
+        # No outline: fall back to the box, unless it is cut off.
+        if found.cut_off:
+            return None
         x1, y1, x2, y2 = found.box_px
         offset = np.array([(x1 + x2) / 2, (y1 + y2) / 2]) - pixels[0]
-        along = per_cm / pixels_per_cm
         sideways = float(offset @ along) / pixels_per_cm * 0.01
         # An upright box only gives the width along an image axis: on a slant
         # its extent mixes in the object's depth (a 40 mm block read 80 mm).
@@ -522,8 +541,17 @@ class _GraspSkill(Skill[GraspInput]):
         object stayed on the table.
         The camera: looking along the fingers, a held object stays the same
         size in the image; one left on the table is now farther away and looks
-        smaller (about 0.6 times across after a 6 cm lift)."""
+        smaller (about 0.6 times across after a 6 cm lift).
+
+        The station ignores a repeated close into a jaw it thinks is holding
+        something, so the gripper is stopped first (which resets that) and
+        then closed: without it, a bottle left on the table read as held."""
         ctx = self._ctx
+        stopped = await ctx.station.arm(ctx.arm).stop()
+        if stopped.outcome in HALT_OUTCOMES:
+            return _stage(
+                check_move(stopped) or SkillResult.error("stop failed"), "lifted"
+            )
         again = await ctx.lease.arm(ctx.arm).set_gripper(CLOSED)
         if again.outcome in HALT_OUTCOMES:
             return SkillResult(
@@ -566,11 +594,9 @@ class _GraspSkill(Skill[GraspInput]):
         return held, moved_with_gripper, frame
 
     async def _gripper_opening(self, result: CommandResult | None) -> float | None:
-        if result is not None and isinstance(result.record, CommandRecord):
-            phase = result.record.phase
-            gripper = phase.completion.gripper if phase.kind == "finished" else None
-            if gripper is not None:
-                return float(gripper.measured_angle_radians) / OPEN_ANGLE_RAD
+        finished = None if result is None else _finished_opening(result)
+        if finished is not None:
+            return finished
         state = await self._ctx.station.arm(self._ctx.arm).state()
         return None if state.gripper_opening is None else float(state.gripper_opening)
 
@@ -610,16 +636,54 @@ class TrackNPickSide(_GraspSkill):
 
 
 async def _gripper(ctx: ArmContext, opening: float) -> SkillResult | None:
-    result = await ctx.lease.arm(ctx.arm).set_gripper(opening)
-    if result.outcome in HALT_OUTCOMES:
-        return SkillResult(
-            {"error": f"gripper {result.outcome}: stop and inspect"},
-            is_error=True,
-            halt=True,
-            interrupted=result.outcome is ResultOutcome.INTERRUPTED,
-        )
-    if result.outcome not in (ResultOutcome.COMPLETED, ResultOutcome.STOPPED_SHORT):
-        return SkillResult.error(f"gripper {result.outcome}", detail=result.detail)
+    """Open (or close) the gripper; an opening that falls well short is
+    retried once after a stop, then reported, so a pick never goes in with
+    the fingers shut.
+
+    Why: the station treats a jaw that stalls as holding something and then
+    ignores every goal on the same side of it. Commanded open in the folded
+    rest pose, the jaw stalled on the table at -0.07 rad, just past closed,
+    where every goal is on that side; it stayed shut, reporting each command
+    as completed ("holding an object or blocked"), and a side pick pushed a
+    bottle over with closed fingers. A stop resets the jaw's controller."""
+    for attempt in range(2):
+        result = await ctx.lease.arm(ctx.arm).set_gripper(opening)
+        if result.outcome in HALT_OUTCOMES:
+            return SkillResult(
+                {"error": f"gripper {result.outcome}: stop and inspect"},
+                is_error=True,
+                halt=True,
+                interrupted=result.outcome is ResultOutcome.INTERRUPTED,
+            )
+        if result.outcome not in (
+            ResultOutcome.COMPLETED,
+            ResultOutcome.STOPPED_SHORT,
+        ):
+            return SkillResult.error(f"gripper {result.outcome}", detail=result.detail)
+        reached = _finished_opening(result)
+        if opening < OPEN_CHECK_ABOVE or reached is None:
+            return None
+        if reached >= opening - OPEN_SHORTFALL:
+            return None
+        if attempt == 0:
+            stopped = await ctx.station.arm(ctx.arm).stop()
+            if stopped.outcome in HALT_OUTCOMES:
+                return check_move(stopped)
+    return SkillResult.error(
+        f"the gripper didn't open: asked for {opening:.2f}, it stopped at "
+        f"{reached:.2f}",
+        detail=result.detail,
+        hint="look at the wrist camera for something between the jaws",
+    )
+
+
+def _finished_opening(result: CommandResult) -> float | None:
+    """The gripper opening (0-1) a finished gripper command measured."""
+    if isinstance(result.record, CommandRecord):
+        phase = result.record.phase
+        gripper = phase.completion.gripper if phase.kind == "finished" else None
+        if gripper is not None:
+            return float(gripper.measured_angle_radians) / OPEN_ANGLE_RAD
     return None
 
 
@@ -692,3 +756,59 @@ def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> floa
     inter = width * height
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0
+
+
+def _silhouette_offset_and_width(
+    found: Located, grip_px: np.ndarray, along: np.ndarray
+) -> tuple[float, float | None] | None:
+    """(Object's centre along `along`, its extent there or None), in pixels,
+    from its outline through the grip point; None if there is no clean
+    outline or `along` is too slanted to read on one row or column."""
+    if max(abs(along[0]), abs(along[1])) < AXIS_ALIGNED:
+        return None
+    mask = object_mask(found.frame.image_bgr, found.box_px)
+    if mask is None:
+        return None
+    x1, y1, x2, y2 = found.box_px
+    horizontal = abs(along[0]) >= abs(along[1])
+    if horizontal:
+        span = span_on_row(mask, grip_px[1], found.box_px, grip_px[0])
+        limit = mask.shape[1]
+    else:  # read down a column: transpose the image and the box
+        span = span_on_row(mask.T, grip_px[0], (y1, x1, y2, x2), grip_px[1])
+        limit = mask.shape[0]
+    if span is None:
+        return None
+    low, high = span
+    # Touching the image edge: part of it is out of view on this line.
+    if low <= 1 or high >= limit - 1:
+        return None
+    axis = 0 if horizontal else 1
+    # The outline's middle on that line, as a position along `along` (which is
+    # nearly this image axis), and its extent measured the same way.
+    point = np.array(grip_px, dtype=float)
+    point[axis] = (low + high) / 2
+    return float(point @ along), (high - low) * abs(float(along[axis]))
+
+
+def _hover_estimate(found: Located, planned: np.ndarray) -> np.ndarray:
+    """Where the object stands, from the plan and the hover view together.
+
+    If the wrist and scene cameras agree, average their mean with the plan:
+    either can be ~10 mm off. If not, one of them is probably wrong, so take
+    the median of the plan, the wrist camera's and the scene camera's
+    estimates: averaging let one bad reading through (with the arm hovering
+    over a bottle the scene camera put it 41 mm short, and the pick closed on
+    its near edge and knocked it over)."""
+    plan = _with_height(planned, 0.0)
+    best = found.best_point_m
+    if found.both_views_agree and best is not None:
+        return (best + plan) / 2
+    estimates = [
+        point
+        for point in (found.table_point_m, found.scene_point_m)
+        if point is not None
+    ]
+    if len(estimates) < 2:
+        return (estimates[0] + plan) / 2 if estimates else plan
+    return np.median(np.array([plan, *estimates]), axis=0)
