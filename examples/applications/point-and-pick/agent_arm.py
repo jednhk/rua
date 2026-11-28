@@ -36,7 +36,7 @@ import numpy as np
 from calibrate_wrist_camera import CALIBRATION_FILE
 from cyclopts import App, Parameter
 from numpy.typing import NDArray
-from point_and_pick.arm_power import offer_release, power_on
+from point_and_pick.arm_power import offer_release, power_on, require_camera
 from point_and_pick.camera_intrinsics import fit_to_size
 from point_and_pick.laptop_camera import (
     TYPICAL_HORIZONTAL_FOV_DEG,
@@ -151,6 +151,7 @@ async def _run(
 ) -> None:
     async with StationClient() as station:
         arm = await station.resolve_arm_name(requested_arm)
+        await require_camera(station, camera)
         try:
             async with station.holding_lease(
                 "point and pick: agent", required_cameras=[camera]

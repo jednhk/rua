@@ -37,3 +37,18 @@ async def offer_release(station: StationClient, arm: str) -> None:
     if answer.strip().lower() != "k":
         result = await station.arm(arm).disable()
         print(f"Torque off: {result.outcome}")
+
+
+async def require_camera(station: StationClient, name: str) -> None:
+    """Quit with a clear message if the station has no camera `name`.
+
+    A lease that requires a camera the station doesn't have is granted, but
+    every move is then refused as "camera unavailable": a shell left with the
+    simulator's POINT_AND_PICK_CAMERA=sim_wrist looked like a broken camera."""
+    names = await station.camera_names()
+    if name not in names:
+        raise SystemExit(
+            f"The station has no camera {name!r} (it has {names}). "
+            "Is POINT_AND_PICK_CAMERA left over from the simulator? "
+            "unset POINT_AND_PICK_CAMERA POINT_AND_PICK_CALIBRATION"
+        )

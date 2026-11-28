@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Annotated
 
 from cyclopts import App, Parameter
-from point_and_pick.arm_power import offer_release, power_on
+from point_and_pick.arm_power import offer_release, power_on, require_camera
 from point_and_pick.camera_intrinsics import fit_to_size
 from point_and_pick.object_finder import ObjectFinder
 from point_and_pick.object_tracker import DEFAULT_MODEL as TRACKER_MODEL
@@ -110,6 +110,7 @@ async def _run(scene_camera: str | None, agent_model: str) -> None:
     shared = SharedContext.load()
     async with StationClient() as station:
         arm = await station.resolve_arm_name(None)
+        await require_camera(station, WRIST_CAMERA)
         try:
             async with station.holding_lease(
                 "point and pick: two agents", required_cameras=[WRIST_CAMERA]
