@@ -116,14 +116,18 @@ class WristFrameTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(arm, "grab_posed_frame", return_value=source):
             found = await arm.locate(ctx, target)
             self.assertIsInstance(found, arm.Located)
-            self.assertTrue(ctx.phone_search_locked)
+            self.assertIn("red tape roll", ctx.wrist_acquired)
             self.assertIs(grasp._recent_sighting(ctx, target, [0.0] * 5), found)
             self.assertIsInstance(await arm.find_in_scene(ctx, "red tape roll"), str)
             visible = False
             self.assertIsInstance(await arm.locate(ctx, target), str)
-            self.assertTrue(ctx.phone_search_locked)
             self.assertIsInstance(await arm.find_in_scene(ctx, "red tape roll"), str)
-        self.assertEqual(prompts, ["phone", "wrist", "wrist"])
+            # A different object may still be searched for with the phone.
+            visible = True
+            self.assertIsInstance(
+                await arm.find_in_scene(ctx, "blue block"), arm.SceneSighting
+            )
+        self.assertEqual(prompts, ["phone", "wrist", "wrist", "phone"])
 
 
 if __name__ == "__main__":

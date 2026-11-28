@@ -103,6 +103,9 @@ fn read_optional_config<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
+/// Largest grip force a per-arm `gripper.toml` may set, as a share of rated torque.
+const MAX_GRIPPER_FORCE_OVERRIDE: f64 = 0.3;
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct GripperOverrides {
@@ -181,9 +184,11 @@ impl RegisteredController {
         let overrides_path = self.directory.join("gripper.toml");
         let overrides: GripperOverrides = read_optional_config(&overrides_path)?;
         if let Some(force) = overrides.force_fraction {
+            // ROBOT-SAFETY: A loose per-arm file may raise the grip a little above the
+            // profile default (0.10), not up to the servo's full rated torque.
             ensure!(
-                force.is_finite() && force > 0.0 && force <= 1.0,
-                "{}: force_fraction must be finite and in (0, 1]",
+                force.is_finite() && force > 0.0 && force <= MAX_GRIPPER_FORCE_OVERRIDE,
+                "{}: force_fraction must be finite and in (0, {MAX_GRIPPER_FORCE_OVERRIDE}]",
                 overrides_path.display()
             );
             gripper.force_fraction = force;

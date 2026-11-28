@@ -238,6 +238,7 @@ fn registered_gripper_force_reaches_driver_without_changing_endpoints() {
         "force_fraction = 0.0",
         "force_fraction = -0.1",
         "force_fraction = 1.01",
+        "force_fraction = 0.31",
         "force_fraction = nan",
         "force_fracton = 0.12",
     ] {

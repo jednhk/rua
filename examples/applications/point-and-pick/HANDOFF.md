@@ -44,7 +44,9 @@ closed empty (opening 0.006); it reopened and backed out. No lift occurred.
 
 User instruction: after Luna first finds the item in the wrist view, never
 prompt the phone to find it again, including on retries or lost tracking.
-`ArmContext.phone_search_locked` now enforces this for the session; look_at
+`ArmContext.wrist_acquired` enforces this per object (the phone may still look
+for a different object); `phone_search_locked` turns the phone off for the
+whole session. Look_at
 and pick dry runs no longer request phone triangulation. The user then
 disconnected the phone; the live dashboard is now wrist-only, offering locate,
 PD centring and top-pick tools. The known 3 cm positioning error remains unresolved.
@@ -62,12 +64,12 @@ From `examples/applications/point-and-pick/`:
 sop/start_station.sh --phone          # LiveKit mode so the phone can join
 cargo run --locked -p hebbian-rua-cli -- phone-invite scene   # link for the phone (1 h)
 # a pick (look_at, dry run, real run; parks out of the phone's view first):
-POINT_AND_PICK_JAWS_FLIPPED=1 PYTHONPATH=. uv run --project ../../python --no-sync \
+POINT_AND_PICK_JAWS_FLIPPED=1 POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905 PYTHONPATH=. uv run --project ../../python --no-sync \
     python runs/tools/real_pick.py top "red tape roll on the checkerboard paper" --run
 # live phone | wrist window:
 PYTHONPATH=. uv run --project ../../python --no-sync python runs/tools/view.py
 # dashboard: direct USB wrist only, tracking box, agent log below:
-POINT_AND_PICK_JAWS_FLIPPED=1 PYTHONPATH=. uv run --project ../../python --no-sync \
+POINT_AND_PICK_JAWS_FLIPPED=1 POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905 PYTHONPATH=. uv run --project ../../python --no-sync \
     python runs/tools/live_arm.py
 ```
 
@@ -115,10 +117,14 @@ Stop: `cargo run -p hebbian-rua-cli -- stop`.
   Close already targets opening 0.0; do not push past the calibrated endpoint.
   Automatic arm discovery now reads optional `arms/<serial>/gripper.toml`
   (`force_fraction = 0.12` for this arm, up from the default 0.10). This caps
-  closing and holding torque at 12% of rated torque. It takes effect after
-  a station restart; normal shutdown returns to rest then releases torque,
-  so coordinate arm support with the user before restarting. No arm trial
-  is needed to configure it.
+  closing and holding torque at 12% of rated torque (the file is capped at
+  0.3). It is station code: the server was rebuilt on 2026-11-29 03:02, so it
+  takes effect at the next station restart; normal shutdown returns to rest
+  then releases torque, so coordinate arm support with the user first.
+- **Gripper range for the planner:** set
+  `POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905` for this arm (jaw travel -0.121 to
+  -2.026 rad); the default 1.5 is the simulator's and made every opening ~27%
+  wider than planned, shifting a "centred" gap 6-8 mm toward the moving jaw.
 - **Powered poses for calibration:** the user can't hold the arm steady by
   hand. The pose generator used (station `preview_poses` with
   `ApproachDirection` + `jaw_yaw`, approximate solutions accepted, tool >= 13 cm

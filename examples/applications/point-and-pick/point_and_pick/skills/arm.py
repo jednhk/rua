@@ -172,6 +172,11 @@ class ArmContext:
     """A scene camera calibrated to the robot, if there is one: scene positions
     and triangulation with the wrist camera."""
     phone_search_locked: bool = False
+    """Switch the scene camera's item searches off for the whole session (the
+    live dashboard sets it when the phone is disconnected)."""
+    wrist_acquired: set[str] = field(default_factory=set)
+    """Things the wrist camera has found: the phone isn't asked to find these
+    again (user rule), but may still look for other objects."""
     motion_log: Callable[[str], None] | None = None
     last_located: "tuple[float, Located] | None" = None
     """The latest `locate` result and when, for a live view to draw."""
@@ -475,7 +480,9 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
             if answer.found is None:
                 return f"{description!r} is not in the wrist view ({answer.reason})"
             box, label = answer.found.box_px, answer.found.label
-    ctx.phone_search_locked = True
+    ctx.wrist_acquired.update(
+        {label, str(description)} if target.box is None else {label}
+    )
     if rebox and tracked is None:
         tighter = await ctx.finder.rebox(frame.image_bgr, box, label)
         if tighter.found is not None:
@@ -510,7 +517,9 @@ async def find_in_scene(ctx: ArmContext, description: str) -> SceneSighting | st
     """Box the object in the newest scene-camera frame (then tighten the box on
     a crop) and place it in the robot frame; the reason if not."""
     if ctx.phone_search_locked:
-        return "the item was acquired in the wrist view; further phone item searches are disabled"
+        return "phone item searches are switched off for this session"
+    if any(same_thing(seen, description) for seen in ctx.wrist_acquired):
+        return "the item was acquired in the wrist view; the phone isn't asked to find it again"
     if ctx.scene is None:
         return "no scene camera calibrated to the robot"
     image = ctx.scene.latest()
@@ -658,3 +667,40 @@ def _cast(
     if direction[2] >= -1e-6:
         return None
     return origin + (TABLE_HEIGHT_M - origin[2]) / direction[2] * direction
+
+
+_COLOURS = {
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "blue",
+    "purple",
+    "pink",
+    "white",
+    "black",
+    "grey",
+    "gray",
+    "silver",
+    "gold",
+    "brown",
+    "clear",
+}
+_FILLER = {"the", "a", "an", "on", "in", "of", "at", "by", "with", "near", "next", "to"}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in text.lower().replace(",", " ").split() if w not in _FILLER}
+
+
+def same_thing(seen: str, asked: str) -> bool:
+    """The vision model's label and the asked-for description name the same
+    thing: equal, or sharing two words that aren't filler ("red tape roll"
+    and "red tape roll on the checkerboard paper"). Different colours are
+    different objects: the vision model once boxed a white roll for a red one."""
+    if seen.strip().lower() == asked.strip().lower():
+        return True
+    a, b = _words(seen), _words(asked)
+    if (a & _COLOURS) and (b & _COLOURS) and not (a & b & _COLOURS):
+        return False
+    return len(a & b) >= 2

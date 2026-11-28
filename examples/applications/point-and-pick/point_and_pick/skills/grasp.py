@@ -50,6 +50,7 @@ from point_and_pick.skills.arm import (
     Target,
     check_move,
     locate,
+    same_thing,
 )
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
 from point_and_pick.skills.motion import VIEW_MATCH_FRACTION
@@ -933,49 +934,12 @@ def _recent_sighting(
     if ctx.last_located is None or target.label is None:
         return None
     when, found = ctx.last_located
-    if time.time() - when > REUSE_SIGHTING_S or not _same_thing(
+    if time.time() - when > REUSE_SIGHTING_S or not same_thing(
         found.label, target.label
     ):
         return None
     moved = max(abs(a - b) for a, b in zip(joints, found.frame.joints_rad, strict=True))
     return found if moved <= REUSE_JOINT_TOLERANCE_RAD else None
-
-
-_COLOURS = {
-    "red",
-    "orange",
-    "yellow",
-    "green",
-    "blue",
-    "purple",
-    "pink",
-    "white",
-    "black",
-    "grey",
-    "gray",
-    "silver",
-    "gold",
-    "brown",
-    "clear",
-}
-_FILLER = {"the", "a", "an", "on", "in", "of", "at", "by", "with", "near", "next", "to"}
-
-
-def _words(text: str) -> set[str]:
-    return {w for w in text.lower().replace(",", " ").split() if w not in _FILLER}
-
-
-def _same_thing(seen: str, asked: str) -> bool:
-    """The vision model's label and the asked-for description name the same
-    thing: equal, or sharing two words that aren't filler ("red tape roll"
-    and "red tape roll on the checkerboard paper"). Different colours are
-    different objects: the vision model once boxed a white roll for a red one."""
-    if seen.strip().lower() == asked.strip().lower():
-        return True
-    a, b = _words(seen), _words(asked)
-    if (a & _COLOURS) and (b & _COLOURS) and not (a & b & _COLOURS):
-        return False
-    return len(a & b) >= 2
 
 
 def _rim_wall(args: GraspInput) -> float | None:

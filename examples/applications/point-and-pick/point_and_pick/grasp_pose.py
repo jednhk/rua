@@ -87,8 +87,12 @@ PRESS_M = 0.004
 CLOSED_GAP_M = 0.010
 GAP_PER_RAD_M = 0.081
 """Jaw gap near the fingertips: about 10 mm closed, plus this per radian."""
-OPEN_ANGLE_RAD = 1.5
-"""The profile's open_position_radians (opening 1)."""
+OPEN_ANGLE_RAD = float(os.environ.get("POINT_AND_PICK_GRIPPER_RANGE_RAD", "1.5"))
+"""Jaw travel from closed to fully open (opening 0 to 1), in radians. The
+simulator's profile has 1.5; arm 5B7B008348 runs -0.121 to -2.026 rad, so
+POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905 there. With 1.5 on that arm every
+opening was ~27% wider than planned, and a "centred" gap sat 6-8 mm towards
+the moving jaw."""
 OPEN_MARGIN_M = 0.012
 """Room left on the moving jaw's side on the way in."""
 MIN_OPENING = 0.3

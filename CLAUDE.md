@@ -129,10 +129,15 @@ measurements. Keep it current when behaviour changes.
 
 - **Agent skills (`point_and_pick/skills/`).** Actions are skills: pydantic
   input, structured result, offered as `RobotToolSpec`. `SkillRouter` merges them
-  with RUA tools, because `RobotTools.execute` only runs native tools. It exposes
-  only `observe`, `preview_pose` and `stop`, and it is passed straight to RUA's
-  `OpenAIRobotTools`. Moving skills need a fresh, single-use `plan_id` from a dry
-  run (60 s, same target, arm unmoved). Gestures are events to the agent, which
+  with RUA tools, because `RobotTools.execute` only runs native tools. In the
+  arm runners it exposes only `stop` (the robot state is sent with each
+  request instead of `observe`), and it is passed straight to RUA's
+  `OpenAIRobotTools`. Picks are one agent call: the skill previews (station
+  checks every pose) and executes with the same settings; the model changed
+  `fixed_jaw` between a separate dry run and the real run. Other moving skills
+  still need a fresh, single-use `plan_id` from a dry run (60 s, same target,
+  arm unmoved). Any failed action ends the request: no automatic retries.
+  Gestures are events to the agent, which
   decides give/take itself: one model call, not two. Turn directions are
   robot-frame degrees, + = robot's right, posed in Cartesian terms so joint signs
   don't matter. Scene-camera bearings are not robot directions until that camera
@@ -183,7 +188,14 @@ Current state and next steps in detail: `examples/applications/point-and-pick/HA
   vague name got a white roll elsewhere on the desk.
 - Gripper angles differ per arm (this one: -0.12 closed, -2.03 open); use the
   station's `gripper_opening` (0-1). After a stall the station ignores goals
-  on the same side until `stop()`.
+  on the same side until `stop()`. The grasp planner's gap maths needs the
+  arm's jaw travel: `POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905` on this arm
+  (default 1.5, the simulator's). Grip force: optional
+  `arms/<serial>/gripper.toml` `force_fraction` (0.12 here, capped at 0.3);
+  station code, so it needs a station rebuild, then a restart.
+- The phone isn't asked again for an object the wrist camera has found
+  (`ArmContext.wrist_acquired`, per object); `phone_search_locked` switches
+  it off for the whole session (the wrist-only dashboard).
 - Don't filter tool output with grep when checking motion results: a pose run
   printed "done" having moved nothing (0 reachable poses) and it went unseen.
 - `locate` once took the box's bottom edge as the object's base. A rolled look
