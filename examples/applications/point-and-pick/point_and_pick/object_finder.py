@@ -229,10 +229,13 @@ the turn, in degrees (positive = the robot's left). Neighbouring views overlap
 by about a third, so the same object can appear in two of them.
 
 List every distinct physical object a small robot gripper could pick up from
-the table (things like a cup, bottle, tape roll, block, pen, box or toy).
+the table (things like a cup, bottle, tape roll, block, pen, box or toy), and
+every place on the table something could be put down on or in (a sheet of
+paper, the checkerboard calibration sheet, a mat, a tray, a plate, an open
+box); name places as such ("checkerboard paper", "blue mat").
 Ignore people and hands, furniture, walls, screens, cables, the robot itself
-(its gripper may show at the bottom edge), the calibration board and anything
-too big or fixed in place. Give each object a short specific label that tells it
+(its gripper, or something it holds, may show at the bottom edge) and anything
+else too big or fixed in place. Give each object a short specific label that tells it
 apart from the others, with its colour ("red tape roll", "white tape roll").
 
 Each object appears once in your list, in the view where it is most fully and
