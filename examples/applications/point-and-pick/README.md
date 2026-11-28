@@ -17,6 +17,7 @@ scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 | --- | --- | --- |
 | One command: station (real arm or simulator), scene + wrist views, agent prompt | Works in the simulator; the real-arm path is untested | `./run.sh` |
 | Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `calibrate_wrist_camera.py` |
+| Scene-camera calibration (a phone over LiveKit or a webcam, placed in the robot frame) | Built; checked on synthetic views (4 mm, 0.4 deg); not yet run on real cameras | `calibrate_scene_camera.py` |
 | Camera follows your hand, with Kalman prediction | Works on the arm | `track_hand.py` |
 | Pointing gesture and 3D pointing line | Works | `point_to_table.py` |
 | Point along a line; the arm looks along it, the model boxes the first object | Built; not yet run end to end on the arm | `find_target.py` |
@@ -508,6 +509,7 @@ Run it:
 | Module | Responsibility |
 | --- | --- |
 | `calibrate_wrist_camera.py` | Command line: `board`, `capture`, `solve`, `check` |
+| `calibrate_scene_camera.py` | Command line: `lens` (board held in front of it), `place` (board on the table, seen by both cameras), `check` (robot axes and a table grid drawn on its view); writes `calibration/<camera>_camera.json` for `agent_arm.py --scene-camera` |
 | `point_and_pick/charuco_board.py` | Board definition, printing and detection |
 | `point_and_pick/station_frames.py` | Camera frames paired with the still arm's tool pose |
 | `point_and_pick/capture_session.py` | Saves and loads captured views |

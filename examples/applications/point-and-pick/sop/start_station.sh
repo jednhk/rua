@@ -8,6 +8,11 @@
 # Usage:  sop/start_station.sh            (builds first if the binary is missing)
 #         WRIST_CAMERA=/dev/v4l/by-id/... sop/start_station.sh
 #         sop/start_station.sh --rebuild
+#         sop/start_station.sh --phone   LiveKit mode, so a phone can join as the
+#                     scene camera (cargo run -p hebbian-rua-cli -- phone-invite scene).
+#                     The wrist camera then goes through LiveKit too: measured
+#                     ~230 ms old frames at ~12.6 fps (release build), against
+#                     26-85 ms at 20 fps local-only. Needs LIVEKIT_* in .env.
 # Leave it running in its own terminal; Ctrl+C stops the station.
 set -euo pipefail
 
@@ -22,12 +27,17 @@ if [[ ! -e "$WRIST_CAMERA" ]]; then
     exit 1
 fi
 
-if [[ ! -x "$BINARY" || "${1:-}" == "--rebuild" ]]; then
+remote=(--local-only-no-remote-cameras)
+for arg in "$@"; do
+    [[ "$arg" == "--phone" ]] && remote=()
+done
+
+if [[ ! -x "$BINARY" || " $* " == *" --rebuild "* ]]; then
     echo "Building the station (release; needs clang-21 and mold)..."
     (cd "$REPO" && CC=clang-21 CXX=clang++-21 cargo build --release --locked \
         -p hebbian-rua-server -p livekit-cameras)
 fi
 
 echo "Starting the station with wrist camera $WRIST_CAMERA"
-exec "$BINARY" serve --no-recording --local-only-no-remote-cameras \
+exec "$BINARY" serve --no-recording "${remote[@]}" \
     --camera "wrist=$WRIST_CAMERA"
