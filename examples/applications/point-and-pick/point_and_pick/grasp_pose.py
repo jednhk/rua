@@ -296,6 +296,12 @@ async def plan_grasp(
     # so the right is tried first there (left first put the camera under the
     # gripper, by the table, on the real arm).
     preferred = (-1.0, 1.0) if JAWS_FLIPPED else FIXED_JAW_SIDES
+    # A centred close has both jaws clear of the object, so the side asked for
+    # changes nothing but the wrist roll: keep the camera on top (an agent's
+    # fixed_jaw="left" rolled the wrist half a turn, camera under the gripper,
+    # on every pen pick). The side counts only when the fixed jaw presses.
+    if strategy == "centred":
+        fixed_jaw = None
     sides = {None: preferred, "left": (1.0,), "right": (-1.0,)}[fixed_jaw]
     # Every tilt and jaw side's poses go to the station in one batch (one
     # request per combination made re-planning slow); the first combination,

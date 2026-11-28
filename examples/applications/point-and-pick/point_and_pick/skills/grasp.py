@@ -109,7 +109,9 @@ class GraspInput(SkillInput):
             "Which side of the object (as seen from behind the robot) the fixed "
             "jaw goes; it doesn't open, so it comes down right beside the object. "
             "Choose the side with clear space, away from tall neighbours (the arm "
-            "can't see them and would hit them). Default: left, else right."
+            "can't see them and would hit them). Leave it unset unless a tall "
+            "neighbour is close: unset keeps the wrist camera on top, and short "
+            "objects (closed centred) ignore it."
         ),
     )
     grip_height_mm: int | None = Field(

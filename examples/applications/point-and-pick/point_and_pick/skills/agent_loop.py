@@ -58,8 +58,9 @@ Rules:
   things the fingers can close on from above (blocks, balls, a mouse);
   track_n_pick_side for tall upright things (bottles, cans, cups), with
   grip_height_mm on the body, below any neck or lid. The fixed jaw doesn't open
-  and comes down right beside the object: set fixed_jaw to the side with clear
-  space, away from tall neighbours. Decline, and say why, if the gripper can't
+  and comes down right beside the object: leave fixed_jaw unset (it keeps the
+  wrist camera on top) unless a tall neighbour is close to one side; then set
+  it to the side with clear space. Decline, and say why, if the gripper can't
   take it: wider than about 60 mm where it would be held, too heavy, fragile,
   liquid that could spill, or boxed in on both sides.
   width_at_least_mm means the view couldn't measure the width: judge the size
