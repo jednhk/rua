@@ -129,6 +129,17 @@ measurements. Keep it current when behaviour changes.
   view (a pan can't fix tilt). Everything after (finding it, hover, centring,
   grasp, held check) uses only the wrist camera; no estimate falls back to
   the scene camera's position.
+- **Wrist-camera survey (no scene camera needed).** `observe_workspace`
+  goes to a fixed survey pose (tool ~21 cm up and close to the base, camera
+  ~59 deg down, image upright with the robot at its bottom), turns only the
+  base to -80/-40/0/+40/+80 deg, and sends all five photos to the vision
+  model in one call; it lists each object once with the exact base turn that
+  centres it. `find_item` goes up, looks in the current view, then uses the
+  survey (redone if missing or >5 min old, and once more before giving up).
+  Every agent request starts by moving to the survey pose. The pose is chosen
+  once with the station's pose check and kept in
+  `calibration/survey_pose.json`; the station only solves it approximately,
+  so the wrist roll is set afterwards for an upright image.
 - **Hardware direction:** a depth scene camera handles pointing and the scene
   memory in 3D; the wrist camera handles final alignment. Depth alone is 1–3 cm
   off, too loose to grasp blind. Hover from depth, centre with the wrist

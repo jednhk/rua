@@ -205,6 +205,60 @@ SCENE_SCHEMA = {
     "additionalProperties": False,
 }
 
+VIEWS_INSTRUCTIONS = """\
+You get several photos from one camera on a robot arm, taken one after another
+while the robot's base turned: each photo is labelled with its view number and
+the turn, in degrees (positive = the robot's left). Neighbouring views overlap
+by about a third, so the same object can appear in two of them.
+
+List every distinct physical object a small robot gripper could pick up from
+the table (things like a cup, bottle, tape roll, block, pen, box or toy).
+Ignore people and hands, furniture, walls, screens, cables, the robot itself
+(its gripper may show at the bottom edge), the calibration board and anything
+too big or fixed in place. Give each object a short specific label that tells it
+apart from the others, with its colour ("red tape roll", "white tape roll").
+
+Each object appears once in your list, in the view where it is most fully and
+centrally visible; name the other views it also appears in. Answer in JSON with
+"objects": a list of {label, view, box_2d, also_in_views}: view is the view
+number, box_2d is [ymin, xmin, ymax, xmax] of a tight box around it in that
+view, each normalized to 0-1000 of the image height or width, and
+also_in_views lists the other view numbers it appears in. An empty list if
+there are none.
+"""
+
+VIEWS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "objects": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "view": {"type": "integer"},
+                    "box_2d": {"type": "array", "items": {"type": "integer"}},
+                    "also_in_views": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["label", "view", "box_2d", "also_in_views"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["objects"],
+    "additionalProperties": False,
+}
+
+
+@dataclass(frozen=True)
+class ViewObject:
+    label: str
+    view: int
+    """Index into the views passed to `list_views`."""
+    box_px: tuple[int, int, int, int]
+    also_in_views: tuple[int, ...]
+
+
 QUESTION_INSTRUCTIONS = """\
 You answer questions about objects on a table near a robot, using only the facts
 given. Facts list each item's number, label and direction from the camera,
@@ -486,6 +540,48 @@ class ObjectFinder:
             seconds=seconds,
             raw=raw,
         )
+
+    async def list_views(
+        self, views: list[tuple[str, NDArray[np.uint8]]]
+    ) -> tuple[list[ViewObject], float]:
+        """Pickable objects across several photos of one sweep, in one call.
+
+        `views`: (caption, image) per view, e.g. ("View 2: turned +40 deg").
+        Each object comes back once, in the view that shows it best, with the
+        other views it is in; the call takes all the photos at once so
+        overlapping neighbours aren't listed twice. Returns the objects and
+        the call's seconds."""
+        started = time.perf_counter()
+        photos = [
+            (f"View {i}. {caption}", encode_jpeg(image))
+            for i, (caption, image) in enumerate(views)
+        ]
+        raw = await self._ask(VIEWS_INSTRUCTIONS, photos, VIEWS_SCHEMA, "view_objects")
+        seconds = time.perf_counter() - started
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {}
+        objects = []
+        for entry in data.get("objects", []):
+            view = entry.get("view")
+            if not isinstance(view, int) or not 0 <= view < len(views):
+                continue
+            height, width = views[view][1].shape[:2]
+            found, _ = _parse_box(entry, width, height)
+            if found is None or not found.label.strip():
+                continue
+            objects.append(
+                ViewObject(
+                    label=found.label.strip(),
+                    view=view,
+                    box_px=found.box_px,
+                    also_in_views=tuple(
+                        v for v in entry.get("also_in_views", []) if isinstance(v, int)
+                    ),
+                )
+            )
+        return objects, seconds
 
     async def answer_about_scene(self, question: str, facts: str) -> str:
         """A short answer to `question` from the scene memory's `facts` (no image)."""

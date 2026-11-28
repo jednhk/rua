@@ -39,6 +39,10 @@ a request:
 
 Rules:
 - Use context_get when you need the current state of the table.
+- Each request starts with the arm at the survey pose (high, camera tilted
+  down). To find or pick something that may not be in the wrist view, call
+  find_item first; it turns the base using the workspace survey. For "what's
+  on the table?", call observe_workspace (it sweeps the front half).
 - Call the chosen top/side pick skill directly once with the target and grip
   settings. It owns target geometry, grasp approach and execution internally with
   immutable settings. Do not call locate first for a pick or supply dry_run

@@ -56,7 +56,9 @@ from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
 from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill, OverviewNTurn
 from point_and_pick.skills.router import SkillRouter
+from point_and_pick.skills.survey import FindItem, ObserveWorkspace
 from point_and_pick.station_frames import decode_jpeg
+from point_and_pick.workspace import go_high
 from point_and_pick.wrist_camera import WristCameraCalibration
 from point_and_pick.wrist_tracker import WristTracker
 
@@ -163,6 +165,8 @@ async def _run(
                         "wrist tracker (locate now asks the model every time)",
                     )
                 skills = [
+                    FindItem(ctx),
+                    ObserveWorkspace(ctx),
                     LocateSkill(ctx),
                     OverviewNTurn(ctx),
                     TrackNPickTop(ctx),
@@ -207,6 +211,12 @@ async def _run(
                     request = (await asyncio.to_thread(input, "> ")).strip()
                     if not request:
                         continue
+                    # Every request starts from the survey pose (high, camera
+                    # tilted down at the table, base turn kept).
+                    async with router.motion_lock():
+                        moved = await go_high(ctx, keep_turn=True)
+                    if moved is not None:
+                        print(f"Couldn't move up first: {moved.text}")
                     reply = await agent.handle(
                         AgentEvent("task", {"type": "task", "request": request})
                     )

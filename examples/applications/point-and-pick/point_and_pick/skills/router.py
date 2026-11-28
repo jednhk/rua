@@ -40,6 +40,11 @@ class SkillRouter:
         self._motion = asyncio.Lock()
         self._log = log
 
+    def motion_lock(self) -> asyncio.Lock:
+        """The lock moving skills hold, for code that moves the arm between
+        agent requests."""
+        return self._motion
+
     @property
     def tools(self) -> list[RobotToolSpec]:
         robot = (
