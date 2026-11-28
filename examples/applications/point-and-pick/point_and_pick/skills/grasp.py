@@ -33,6 +33,7 @@ from hebbian_rua.client.station_types import CommandResult, ResultOutcome
 from point_and_pick.grasp_pose import (
     GraspKind,
     GraspPlan,
+    heading_from_pan_axis,
     plan_grasp,
     sideways_unit,
 )
@@ -105,6 +106,17 @@ class GraspInput(SkillInput):
         le=250,
         description="Height above the table to close the fingers at (mm).",
     )
+    rim_wall_mm: int | None = Field(
+        None,
+        ge=1,
+        le=30,
+        description=(
+            "For a ring or anything hollow (a tape roll, a cup, a bowl): grip its "
+            "wall, this thick (mm), at the fixed jaw's edge, one jaw outside and "
+            "one in the hole, instead of across the middle, where the jaws fall "
+            "into the hole. Leave unset for solid objects."
+        ),
+    )
     dry_run: bool = True
     plan_id: str | None = None
 
@@ -153,7 +165,9 @@ class _GraspSkill(Skill[GraspInput]):
             result.data["trace"] = self._trace
             return result
 
-        found = await locate(ctx, args.target, triangulate=True)
+        found = _recent_sighting(ctx, args.target, joints)
+        if found is None:
+            found = await locate(ctx, args.target, triangulate=True)
         if isinstance(found, str):
             return SkillResult.error(
                 found, hint="if it may be out of the wrist view, try overview_n_turn"
@@ -188,7 +202,13 @@ class _GraspSkill(Skill[GraspInput]):
         grip = _with_height(found.best_point_m, grip_z)
         half_width = _planning_half_width(found.width_m)
         grasp = await plan_grasp(
-            ctx.station, ctx.arm, self.kind, grip, half_width, args.fixed_jaw
+            ctx.station,
+            ctx.arm,
+            self.kind,
+            grip,
+            half_width,
+            args.fixed_jaw,
+            _rim_wall(args),
         )
         if isinstance(grasp, str):
             other = "track_n_pick_side" if self.kind == "top" else "track_n_pick_top"
@@ -363,7 +383,13 @@ class _GraspSkill(Skill[GraspInput]):
                 )
             grip = refined
         grasp = await plan_grasp(
-            ctx.station, ctx.arm, self.kind, grip, half_width, args.fixed_jaw
+            ctx.station,
+            ctx.arm,
+            self.kind,
+            grip,
+            half_width,
+            args.fixed_jaw,
+            _rim_wall(args),
         )
         if isinstance(grasp, str):
             return SkillResult.error(grasp, stage_reached="hover_verified")
@@ -436,9 +462,10 @@ class _GraspSkill(Skill[GraspInput]):
         measured = await self._measure_from_pre_grasp(label, grasp)
         if measured is None:
             return grasp, 0, half_width
-        sideways, width = measured
+        sideways, width, forward = measured
         self._note(
-            f"pre-grasp view: {sideways * 1000:+.0f} mm sideways of the plan, "
+            f"pre-grasp view: {sideways * 1000:+.0f} mm sideways, "
+            f"{forward * 1000:+.0f} mm forward of the plan, "
             + (
                 "width not measurable"
                 if width is None
@@ -455,19 +482,30 @@ class _GraspSkill(Skill[GraspInput]):
         )
         if (
             abs(sideways) <= CENTRE_TOLERANCE_M
+            and abs(forward) <= CENTRE_TOLERANCE_M
             and abs(new_half_width - half_width) <= WIDTH_TOLERANCE_M / 2
         ):
             return grasp, 0, half_width
-        if abs(sideways) > REFINE_LIMIT_M:
+        if float(np.hypot(sideways, forward)) > REFINE_LIMIT_M:
             return SkillResult.error(
                 f"at the pre-grasp pose it is {sideways * 1000:.0f} mm to the side "
-                "of the plan",
+                f"and {forward * 1000:.0f} mm forward of the plan",
                 stage_reached="pre_grasp",
                 hint="make a new dry run from here",
             )
-        corrected = grasp.object_m + sideways * sideways_unit(grasp.object_m)
+        corrected = (
+            grasp.object_m
+            + sideways * sideways_unit(grasp.object_m)
+            + forward * heading_from_pan_axis(grasp.object_m)
+        )
         regrasp = await plan_grasp(
-            ctx.station, ctx.arm, self.kind, corrected, new_half_width, args.fixed_jaw
+            ctx.station,
+            ctx.arm,
+            self.kind,
+            corrected,
+            new_half_width,
+            args.fixed_jaw,
+            _rim_wall(args),
         )
         if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
             return SkillResult.error(
@@ -481,7 +519,7 @@ class _GraspSkill(Skill[GraspInput]):
 
     async def _measure_from_pre_grasp(
         self, label: str, grasp: GraspPlan
-    ) -> tuple[float, float | None] | None:
+    ) -> tuple[float, float | None, float] | None:
         """(sideways offset of the object from the plan, its width or None),
         from the wrist camera at the pre-grasp pose; None if it can't tell.
 
@@ -497,6 +535,7 @@ class _GraspSkill(Skill[GraspInput]):
         found = await locate(self._ctx, Target(label=label), rebox=True)
         if isinstance(found, str):
             return None
+        forward = _forward_offset(self._ctx, found, grasp)
         unit = sideways_unit(grasp.object_m)
         pixels = self._ctx.calibration.project_world_points(
             found.frame.tool, np.array([grasp.object_m, grasp.object_m + 0.01 * unit])
@@ -512,6 +551,7 @@ class _GraspSkill(Skill[GraspInput]):
             return (
                 float(centre_px - pixels[0] @ along) / pixels_per_cm * 0.01,
                 None if width_px is None else width_px / pixels_per_cm * 0.01,
+                forward,
             )
         # No outline: fall back to the box, unless it is cut off.
         if found.cut_off:
@@ -522,9 +562,9 @@ class _GraspSkill(Skill[GraspInput]):
         # An upright box only gives the width along an image axis: on a slant
         # its extent mixes in the object's depth (a 40 mm block read 80 mm).
         if max(abs(along[0]), abs(along[1])) < AXIS_ALIGNED:
-            return sideways, None
+            return sideways, None, forward
         extent = (x2 - x1) if abs(along[0]) >= abs(along[1]) else (y2 - y1)
-        return sideways, extent / pixels_per_cm * 0.01
+        return sideways, extent / pixels_per_cm * 0.01, forward
 
     def _note(self, text: str) -> None:
         self._trace.append(text)
@@ -827,3 +867,100 @@ def _hover_estimate(found: Located, planned: np.ndarray) -> np.ndarray:
     if len(estimates) < 2:
         return (estimates[0] + plan) / 2 if estimates else plan
     return np.median(np.array([plan, *estimates]), axis=0)
+
+
+REUSE_SIGHTING_S = 30.0
+REUSE_JOINT_TOLERANCE_RAD = 0.01
+
+
+def _recent_sighting(
+    ctx: ArmContext, target: Target, joints: list[float]
+) -> Located | None:
+    """The last `locate` result if it is of this target, under REUSE_SIGHTING_S
+    old, triangulated with the scene camera, and taken from where the arm still
+    is: then a dry run right after look_at doesn't box it in both cameras again
+    (three vision calls for the answer it already has)."""
+    if ctx.last_located is None or target.label is None:
+        return None
+    when, found = ctx.last_located
+    if time.time() - when > REUSE_SIGHTING_S or not _same_thing(
+        found.label, target.label
+    ):
+        return None
+    if found.triangulated_m is None and found.scene_point_m is None:
+        return None
+    moved = max(abs(a - b) for a, b in zip(joints, found.frame.joints_rad, strict=True))
+    return found if moved <= REUSE_JOINT_TOLERANCE_RAD else None
+
+
+_COLOURS = {
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "blue",
+    "purple",
+    "pink",
+    "white",
+    "black",
+    "grey",
+    "gray",
+    "silver",
+    "gold",
+    "brown",
+    "clear",
+}
+_FILLER = {"the", "a", "an", "on", "in", "of", "at", "by", "with", "near", "next", "to"}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in text.lower().replace(",", " ").split() if w not in _FILLER}
+
+
+def _same_thing(seen: str, asked: str) -> bool:
+    """The vision model's label and the asked-for description name the same
+    thing: equal, or sharing two words that aren't filler ("red tape roll"
+    and "red tape roll on the checkerboard paper"). Different colours are
+    different objects: the vision model once boxed a white roll for a red one."""
+    if seen.strip().lower() == asked.strip().lower():
+        return True
+    a, b = _words(seen), _words(asked)
+    if (a & _COLOURS) and (b & _COLOURS) and not (a & b & _COLOURS):
+        return False
+    return len(a & b) >= 2
+
+
+def _rim_wall(args: GraspInput) -> float | None:
+    return None if args.rim_wall_mm is None else args.rim_wall_mm / 1000
+
+
+LOW_OBJECT_M = 0.05
+"""Forward corrections are measured only for objects lower than this: the
+outline's centre of a tall one sits well above the grip height."""
+
+
+def _forward_offset(ctx: ArmContext, found: Located, grasp: GraspPlan) -> float:
+    """How far forward (along the heading from the pan axis) of the plan the
+    object is, from its outline's centre at the pre-grasp view; 0 if it can't
+    tell. Two pick tries came in 3 cm short of a tape roll and an extrusion;
+    sideways was already corrected here, forward wasn't."""
+    height = found.height_m
+    if height is None or height > LOW_OBJECT_M or found.cut_off:
+        return 0.0
+    mask = object_mask(found.frame.image_bgr, found.box_px)
+    if mask is None:
+        return 0.0
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return 0.0
+    centre_px = np.array([xs.mean(), ys.mean()])
+    ref = np.array([grasp.object_m[0], grasp.object_m[1], height / 2])
+    sideways, heading = sideways_unit(ref), heading_from_pan_axis(ref)
+    p = ctx.calibration.project_world_points(
+        found.frame.tool, np.array([ref, ref + 0.01 * sideways, ref + 0.01 * heading])
+    )
+    jacobian = np.column_stack([p[1] - p[0], p[2] - p[0]])  # pixels per cm
+    if abs(np.linalg.det(jacobian)) < 1.0:
+        return 0.0
+    _, forward_cm = np.linalg.solve(jacobian, centre_px - p[0])
+    return float(forward_cm) * 0.01

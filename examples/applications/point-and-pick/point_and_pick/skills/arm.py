@@ -518,10 +518,9 @@ async def find_in_scene(ctx: ArmContext, description: str) -> SceneSighting | st
     answer = await ctx.finder.find_named(image, description)
     if answer.found is None:
         return f"{description!r} is not in the scene camera's view ({answer.reason})"
+    # One call: a tighter box on a crop matters for sizes close up, not for
+    # where a distant camera places the object.
     box = answer.found.box_px
-    tighter = await ctx.finder.rebox(image, box, description)
-    if tighter.found is not None:
-        box = tighter.found.box_px
     camera = ctx.scene.camera
     point, _, height = object_geometry(camera.calibration, FIXED_POSE, box, image)
     return SceneSighting(

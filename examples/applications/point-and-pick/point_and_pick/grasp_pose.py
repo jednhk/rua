@@ -226,14 +226,31 @@ async def plan_grasp(
     object_m: np.ndarray,
     half_width_m: float,
     fixed_jaw: Literal["left", "right"] | None = None,
+    rim_wall_m: float | None = None,
 ) -> GraspPlan | str:
     """The best grasp plan for an object centred at `object_m` (its height is
     where the fingers close), or why there is none. `fixed_jaw`: which side of
     the object (as seen from the robot) the fixed jaw goes; the station doesn't
     know about other objects, and a jaw coming down beside a taller neighbour
     hits it (seen in the simulator: a trip)."""
+    # A rim grasp (a ring, a tape roll, a cup): close across the wall at the
+    # fixed jaw's edge, one jaw outside, the other in the hole, instead of
+    # across the middle, where the jaws fell into the hole and closed on
+    # nothing (real arm, a tape roll). The object's half width is then its
+    # outer radius, and the grip is planned for the wall alone.
+    outer_radius_m = half_width_m
+    if rim_wall_m is not None:
+        half_width_m = rim_wall_m / 2
     offset = half_width_m + JAW_CLEARANCE_M - FIXED_JAW_INNER_FACE_M
-    sides = {None: FIXED_JAW_SIDES, "left": (1.0,), "right": (-1.0,)}[fixed_jaw]
+    rim_shift = 0.0 if rim_wall_m is None else outer_radius_m - rim_wall_m / 2
+    # The wrist camera rides on the gripper at tool +Y. Asking for tool X
+    # along +sideways keeps +Y up and towards the base (the camera on top,
+    # clear of the table); -sideways turns it underneath. With the jaws
+    # flipped, tool +X along +sideways puts the real fixed jaw on the right,
+    # so the right is tried first there (left first put the camera under the
+    # gripper, by the table, on the real arm).
+    preferred = (-1.0, 1.0) if JAWS_FLIPPED else FIXED_JAW_SIDES
+    sides = {None: preferred, "left": (1.0,), "right": (-1.0,)}[fixed_jaw]
     for tilt, side in product(TILTS_DEG[kind], sides):
         # The grip point's own heading sets the sideways direction, which sets
         # the grip point: a few rounds settle it.
@@ -246,7 +263,7 @@ async def plan_grasp(
         for _ in range(3):
             grip_m = (
                 object_m
-                + side * sideways_unit(grip_m) * offset
+                + side * sideways_unit(grip_m) * (rim_shift + offset)
                 + heading_from_pan_axis(grip_m) * depth
             )
         closing = side * sideways_unit(grip_m)
