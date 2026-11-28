@@ -45,6 +45,7 @@ from point_and_pick.laptop_camera import (
     horizontal_fov_from_file,
 )
 from point_and_pick.object_finder import ObjectFinder, Provider
+from point_and_pick.object_tracker import DEFAULT_MODEL as TRACKER_MODEL
 from point_and_pick.scene_camera import SceneCamera, SceneSource
 from point_and_pick.scene_watcher import SceneWatcher, draw_memory
 from point_and_pick.skills.agent_loop import DEFAULT_MODEL, AgentLoop
@@ -57,6 +58,7 @@ from point_and_pick.skills.motion import LocateSkill, OverviewNTurn
 from point_and_pick.skills.router import SkillRouter
 from point_and_pick.station_frames import decode_jpeg
 from point_and_pick.wrist_camera import WristCameraCalibration
+from point_and_pick.wrist_tracker import WristTracker
 
 from hebbian_rua import RobotTools, StationClient
 from hebbian_rua.client.environment import load_environment
@@ -151,6 +153,14 @@ async def _run(
             ) as lease:
                 await power_on(station, arm)
                 ctx = ArmContext(station, lease, arm, camera, calibration, finder)
+                if TRACKER_MODEL.is_file():
+                    # Between steps the tracker answers "where is it" while it
+                    # is confident, instead of a vision-model call.
+                    ctx.tracker = WristTracker(station, camera)
+                    _background(
+                        ctx.tracker.run(),
+                        "wrist tracker (locate now asks the model every time)",
+                    )
                 skills = [
                     LocateSkill(ctx),
                     OverviewNTurn(ctx),

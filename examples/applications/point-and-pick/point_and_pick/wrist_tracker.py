@@ -1,0 +1,114 @@
+"""Follow the object being picked in the wrist camera, to skip vision-model calls.
+
+A pick asks where the object is several times: at the hover, before the
+approach, before and after the lift. Each answer was a vision-model call
+(3-4 s, about $0.0007), even though nothing but the arm had moved. Between
+those steps the arm travels 10-20 cm, too far for a tracker to bridge from one
+still frame to the next, so the tracker runs in the background on every wrist
+frame (about 10 per second), through the moves too.
+
+When a step needs the object, `box_in` updates the tracker on that step's
+still frame and returns its box only if the tracker is confident
+(MIN_CONFIDENCE, the ViT tracker's own score) and the box passes the tracker's
+own checks (it looks like the object's reference views, it is not implausibly
+large). Otherwise the caller asks the vision model, and `start` restarts the
+tracker from that answer.
+"""
+
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.typing import NDArray
+
+from hebbian_rua import StationClient
+from point_and_pick.object_tracker import DEFAULT_MODEL, BoxTracker, TrackState
+from point_and_pick.station_frames import decode_jpeg
+
+MIN_CONFIDENCE = 0.6
+FRAME_EVERY_S = 0.08
+Box = tuple[int, int, int, int]
+
+
+@dataclass
+class TrackerStats:
+    tracked: int = 0
+    """Steps answered by the tracker (vision-model calls saved)."""
+    fallbacks: int = 0
+    """Steps where the tracker wasn't confident and the vision model was asked."""
+
+
+class WristTracker:
+    def __init__(self, station: StationClient, camera: str) -> None:
+        self._station = station
+        self._camera = camera
+        self._tracker = BoxTracker(DEFAULT_MODEL)
+        self._lock = asyncio.Lock()
+        self.label: str | None = None
+        self.last: TrackState | None = None
+        self.stats = TrackerStats()
+        self.failure: BaseException | None = None
+        """Set if the background loop stopped on an error (callers check it)."""
+
+    def start(self, image: NDArray[np.uint8], box: Box, label: str) -> None:
+        """Follow `label`, boxed by the vision model at `box` in `image`."""
+        try:
+            self._tracker.start(image, box)
+        except ValueError:  # too small to track; leave it to the vision model
+            self.stop()
+            return
+        self.label = label
+        self.last = None
+
+    def stop(self) -> None:
+        self._tracker.stop()
+        self.label = None
+        self.last = None
+
+    async def box_in(self, image: NDArray[np.uint8], label: str) -> Box | None:
+        """The tracked box in `image` (a still frame), if it is `label` and the
+        tracker is confident; else None (ask the vision model)."""
+        if self.label != label or not self._tracker.tracking or self.failure:
+            return None
+        async with self._lock:
+            state = self._tracker.update(image)
+        self.last = state
+        if state.lost:
+            self.stop()
+        if state.lost or state.rejected or state.score < MIN_CONFIDENCE:
+            self.stats.fallbacks += 1
+            return None
+        self.stats.tracked += 1
+        return state.box
+
+    async def run(self) -> None:
+        """Keep the tracker on the object through the arm's moves; until cancelled."""
+        try:
+            while True:
+                if self.label is not None and self._tracker.tracking:
+                    snapshot = await self._station.camera_jpeg(self._camera)
+                    image = decode_jpeg(snapshot.jpeg)
+                    async with self._lock:
+                        if self._tracker.tracking:
+                            self.last = self._tracker.update(image)
+                    if self.last is not None and self.last.lost:
+                        self.stop()
+                await asyncio.sleep(FRAME_EVERY_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.failure = error
+            raise
+
+    @contextlib.asynccontextmanager
+    async def running(self) -> AsyncIterator["WristTracker"]:
+        """Run the background loop for the duration of a `with` block."""
+        task = asyncio.create_task(self.run())
+        try:
+            yield self
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task

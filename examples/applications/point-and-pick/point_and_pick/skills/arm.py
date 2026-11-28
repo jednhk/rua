@@ -51,6 +51,7 @@ from point_and_pick.station_frames import (
     tool_pose_of,
 )
 from point_and_pick.wrist_camera import WristCameraCalibration
+from point_and_pick.wrist_tracker import WristTracker
 
 OUT_OF_RANGE = re.compile(r"Joint (\d+) target \S+ rad is outside \[(\S+), (\S+)\] rad")
 LIMIT_MARGIN_RAD = 0.01
@@ -171,6 +172,9 @@ class ArmContext:
     and triangulation with the wrist camera."""
     last_located: "tuple[float, Located] | None" = None
     """The latest `locate` result and when, for a live view to draw."""
+    tracker: "WristTracker | None" = None
+    """Follows the object in the wrist camera; `locate` uses its box instead
+    of a vision-model call while it is confident (see wrist_tracker.py)."""
 
     async def joints(self) -> list[float]:
         return list((await self.station.arm(self.arm).state()).measured_joints)
@@ -431,6 +435,7 @@ async def locate(
         )
     frame = await ctx.wrist_frame()
     height, width = frame.image_bgr.shape[:2]
+    tracked = None
     if target.box is not None:
         # The box must be from the current wrist view. The model names the
         # object at its centre and tightens the box, so later steps can find
@@ -448,14 +453,24 @@ async def locate(
             if item is None:
                 return f"no item {target.item} in the scene memory"
             description = item.label
-        answer = await ctx.finder.find_named(frame.image_bgr, str(description))
-        if answer.found is None:
-            return f"{description!r} is not in the wrist view ({answer.reason})"
-        box, label = answer.found.box_px, answer.found.label
-    if rebox:
+        tracked = (
+            None
+            if ctx.tracker is None
+            else await ctx.tracker.box_in(frame.image_bgr, str(description))
+        )
+        if tracked is not None:
+            box, label = tracked, str(description)
+        else:
+            answer = await ctx.finder.find_named(frame.image_bgr, str(description))
+            if answer.found is None:
+                return f"{description!r} is not in the wrist view ({answer.reason})"
+            box, label = answer.found.box_px, answer.found.label
+    if rebox and tracked is None:
         tighter = await ctx.finder.rebox(frame.image_bgr, box, label)
         if tighter.found is not None:
             box = tighter.found.box_px
+    if ctx.tracker is not None and tracked is None:
+        ctx.tracker.start(frame.image_bgr, box, label)
     x1, y1, x2, y2 = box
     box_2d = [
         round(y1 / height * 1000),
