@@ -189,6 +189,8 @@ class ArmContext:
     """The context both agents share (`shared_context.SharedContext`)."""
     workspace: object | None = None
     """The latest wrist-camera survey (`workspace.Survey`): what was seen where."""
+    lying_flat: dict[str, bool] = field(default_factory=dict)
+    """Per label, whether the vision model said the object lies flat."""
     tracker: "WristTracker | None" = None
     """Follows the object in the wrist camera; `locate` uses its box instead
     of a vision-model call while it is confident (see wrist_tracker.py)."""
@@ -510,7 +512,20 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
         round(y2 / height * 1000),
         round(x2 / width * 1000),
     ]
-    geometry = object_geometry(ctx.calibration, frame.tool, box, frame.image_bgr)
+    # Lying flat or standing: the vision model says so with its box, and the
+    # tracker's boxes reuse what it said for that object.
+    if tracked is None and target.box is None and answer.found is not None:
+        lying = answer.found.lying_flat
+        if lying is not None:
+            ctx.lying_flat[label] = lying
+            ctx.lying_flat[str(description)] = lying
+    else:
+        lying = ctx.lying_flat.get(label)
+    geometry = (
+        lying_geometry(ctx.calibration, frame.tool, box, frame.image_bgr)
+        if lying
+        else object_geometry(ctx.calibration, frame.tool, box, frame.image_bgr)
+    )
     found = Located(label, box, box_2d, geometry[0], frame, geometry[1], geometry[2])
     ctx.last_located = (time.time(), found)
     return found
@@ -553,6 +568,42 @@ async def find_in_scene(ctx: ArmContext, description: str) -> SceneSighting | st
         camera.ray(box_centre(box)),
         encode_jpeg(image),
     )
+
+
+def lying_geometry(
+    calibration: WristCameraCalibration,
+    tool: ToolPose,
+    box: tuple[int, int, int, int],
+    image_bgr: np.ndarray | None = None,
+) -> tuple[np.ndarray | None, float | None, float | None]:
+    """Centre on the table, width and height of an object lying flat (a pen).
+
+    `object_geometry` assumes it stands: the box's bottom edge is its base and
+    the box's height its height. A pen lying along the reach then put its
+    near end at the "base" and its length as a 119 mm height, and a closer
+    view, seeing it at another angle, placed it 7 cm away. Lying flat, its
+    middle is where the middle of its outline (else of its box) meets the
+    table, and it is about as tall as it is wide."""
+    x1, y1, x2, y2 = box
+    centre = ((x1 + x2) / 2, (y1 + y2) / 2)
+    if image_bgr is not None:
+        mask = object_mask(image_bgr, box)
+        if mask is not None:
+            ys, xs = np.nonzero(mask)
+            if len(xs):
+                centre = (float(xs.mean()), float(ys.mean()))
+    point = _cast(calibration, tool, centre)
+    if point is None:
+        return None, None, None
+    origin = calibration.world_from_camera(tool)[:3, 3]
+    focal_px = float(calibration.intrinsics.camera_matrix[0, 0])
+    outline = None if image_bgr is None else _outline_width(image_bgr, box)
+    across_px = outline if outline is not None else min(x2 - x1, y2 - y1)
+    width = min(
+        across_px / focal_px * float(np.linalg.norm(point - origin)),
+        MAX_HALF_WIDTH_M * 2,
+    )
+    return point, width, width
 
 
 def object_geometry(

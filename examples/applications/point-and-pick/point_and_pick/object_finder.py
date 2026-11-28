@@ -10,7 +10,7 @@ pixels and sanity-checked before use.
 import base64
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import cv2
@@ -49,6 +49,9 @@ Answer in JSON with:
 - label: a few words naming the object you found (empty if not found)
 - box_2d: [ymin, xmin, ymax, xmax] of a tight box around that object, each
   normalized to 0-1000 of the image height or width ([0, 0, 0, 0] if not found)
+- lying_flat: true if the object lies flat on the table, its long side along
+  the table (a pen, phone, book, spoon, a box on its side); false if it stands
+  upright (a bottle, cup, can, a roll standing on its end)
 """
 
 REBOX_INSTRUCTIONS = """\
@@ -81,11 +84,25 @@ BOX_SCHEMA = {
 }
 
 
+NAMED_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **BOX_SCHEMA["properties"],  # type: ignore[dict-item]
+        "lying_flat": {"type": "boolean"},
+    },
+    "required": ["found", "label", "box_2d", "lying_flat"],
+    "additionalProperties": False,
+}
+
+
 @dataclass(frozen=True)
 class FoundObject:
     label: str
     box_px: tuple[int, int, int, int]
     """(x1, y1, x2, y2) in image pixels."""
+    lying_flat: bool | None = None
+    """From a named search: lies flat on the table (a pen) rather than
+    standing (a bottle). None when the model wasn't asked."""
 
 
 @dataclass(frozen=True)
@@ -400,7 +417,7 @@ class ObjectFinder:
         raw = await self._ask(
             NAMED_INSTRUCTIONS,
             [(f"Find: {description}", encode_jpeg(image_bgr))],
-            BOX_SCHEMA,
+            NAMED_SCHEMA,
             "named_object",
         )
         seconds = time.perf_counter() - started
@@ -412,6 +429,8 @@ class ObjectFinder:
             return FinderAnswer(None, "the model did not see it", seconds, raw)
         height, width = image_bgr.shape[:2]
         found, reason = _parse_box(data, width, height)
+        if found is not None and isinstance(data.get("lying_flat"), bool):
+            found = replace(found, lying_flat=data["lying_flat"])
         return FinderAnswer(found, reason, seconds, raw)
 
     async def rebox(
