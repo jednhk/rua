@@ -257,7 +257,7 @@ class _Session:
         scene_note = (
             ""
             if self.watcher is None
-            else f"   scene: {len(self.watcher.memory.current(now))} items"
+            else f"   scene: {len(self.watcher.memory.visible())} items"
         )
         put_status(
             shown,
@@ -398,7 +398,7 @@ def _choose(
 
     if watcher is not None:
         item = first_item_on_line(
-            watcher.memory.current(now), ray_pixels(calibration, np.eye(4), line, end)
+            watcher.memory.visible(), ray_pixels(calibration, np.eye(4), line, end)
         )
         if item is not None:
             x1, y1, x2, y2 = item.box_px

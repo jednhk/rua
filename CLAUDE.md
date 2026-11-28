@@ -72,3 +72,76 @@ Split the work between the paths:
 - The model loop handles slow decisions only.
 - Never put a model call inside a stream's keepalive path. Measure model latency
   before relying on it.
+
+## Point and Pick (`examples/applications/point-and-pick/`)
+
+Point at an object and the arm finds it; hold out a hand and it decides what to
+hand over. The folder README has setup, every step, a status table, and
+measurements. Keep it current when behaviour changes.
+
+### Decisions (and why)
+
+- **The vision model names things; geometry and local code do numbers.** Use
+  `gpt-6-luna` by default (user's choice, for cost). On real frames its boxes
+  overlapped the object by 0.90–0.98 (IoU) in 3–4 s, about $0.0007 per scene
+  listing (~$0.30/h). `gpt-6.1-terra` scored 0.92–0.97 at ~$0.0044 (~$2/h);
+  `gpt-5.4-mini` named the right object but scored 0.16. Boxes
+  are `[ymin, xmin, ymax, xmax]` on a 0–1000 scale. OpenAI strict JSON schemas
+  must list every property under `required`.
+- **Don't hard-code gesture semantics** such as hand shape implying object type.
+  Send the vision model an enlarged hand close-up with guidance and let it judge. Local
+  landmark code only decides *when* to ask: pointing, steadiness, palm-down.
+- **Scene memory stores directions, not distances.** Image directions are
+  reliable; distances from the wrist or laptop camera are 1–5 cm off.
+  Relations (left/right/between) come from directions. Add distances only with
+  an uncertainty: box bottom-centre, triangulation, or a depth camera.
+- **Pointing:** finger extension ratios (tip-to-wrist over knuckle-to-wrist),
+  3D or 2D, thresholds measured on a real hand (`pointing.py`). Hysteresis of 3
+  frames, One Euro landmark smoothing, MediaPipe confidences 0.7/0.5/0.5, and
+  the line must hold still 1.5 s (`SteadyLineLock`). A simulated hand set the
+  thresholds wrong once; tune from logged real scores.
+- **A pointing line can go anywhere.** The arm looks along it by turning only
+  shoulder pan and wrist flex, from 5 cm past the fingertip to where the line
+  meets the table, then 15 cm further. One model call covers all the photos.
+  Afterwards it returns to the pose where it last saw the hand. Travelling to
+  look poses is only a fallback.
+- **Following a person's hand:** pan and wrist flex only, never reach toward
+  them. Aim 150 ms ahead with a Kalman filter. Keep the palm 30% down the image,
+  above the gripper fingers. Match every frame to the arm joints at its
+  capture time.
+- **Hand-over trigger:** any pose held still 2 s, except pointing and palm-down.
+  The vision model decides give, take or place from the scene memory, recent events, and
+  the activity each listing reports. This is decision only so far.
+- **Box tracking:** ViT beat CSRT in tests. Boxes are checked against pivots
+  (the original box plus recent confident views, colour similarity ≥ 0.6). It's
+  on hold and off by default.
+- **Hardware direction:** a depth scene camera handles pointing and the scene
+  memory in 3D; the wrist camera handles final alignment. Depth alone is 1–3 cm
+  off, too loose to grasp blind. Hover from depth, centre with the wrist
+  camera, then descend.
+
+### Plan
+
+1. Test the laptop features on real hands: shape-aware give, take, activity.
+2. With the arm: `find_target.py --dry-run`, then live sweeps.
+3. Depth scene camera (model to confirm): camera source with depth, 3D items
+   and pointing line, calibration to robot coordinates.
+4. Grasp: hover, wrist-camera centring (`CameraAimer` aimed at the object),
+   descend, grip check.
+5. Hand-overs on the arm: slow approach, stop short of the hand, release only
+   once the person lets go.
+
+### Gotchas that cost time
+
+- After any `so101 setup`, check `joint_signs` in the arm's `setup.toml`. One
+  arm came out with shoulder pan and wrist roll mirrored (`[-1,1,1,1,-1]`). It
+  broke calibration and would swing the arm the wrong way. Verify with a
+  physical swing: robot-left must read +Y.
+- The station won't plan from a pose its model considers in self-collision,
+  such as the folded rest pose with a wrist camera. Start from an open pose.
+- For low camera lag, use a release build plus `--local-only-no-remote-cameras`.
+  The dev build plus LiveKit gave frames about 660 ms old at 4 fps; this gives
+  26 ms at 20 fps.
+- `JointStream` learns joint limits from refusals: an arm may rest just outside
+  its limits. Scripts that move the arm must offer torque-off in a `finally`.
+- Background asyncio tasks fail silently: check their errors (see `StateHistory`).

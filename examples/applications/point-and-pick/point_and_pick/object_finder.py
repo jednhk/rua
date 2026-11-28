@@ -18,9 +18,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 type Provider = Literal["openai", "gemini"]
-# gpt-6-luna: on a real laptop-camera frame its box overlapped the object by
-# 0.97-0.98 (intersection over union) in about 3 s. gpt-5.4-mini named the right
-# object but its box overlapped only 0.16, which is too loose to grasp from.
+# gpt-6-luna: on a real laptop-camera frame its boxes overlapped the object by
+# 0.90-0.98 (intersection over union) in about 3-4 s, at about $0.0007 per scene
+# listing. gpt-6.1-terra scored 0.92-0.97 at about $0.0044 (six times the cost)
+# for no clear gain. gpt-5.4-mini named the right object but its box overlapped
+# only 0.16, which is too loose to grasp from.
 DEFAULT_MODELS: dict[str, str] = {"openai": "gpt-6-luna", "gemini": "gemini-4-argon"}
 
 INSTRUCTIONS = """\
@@ -121,21 +123,27 @@ def encode_jpeg(image_bgr: NDArray[np.uint8]) -> bytes:
 
 
 SCENE_INSTRUCTIONS = """\
-List every distinct physical object in this image that a small robot gripper could
-pick up from a table or desk: things like a phone, mouse, cup, bottle, pen,
-stapler, box or toy. Ignore people and hands, furniture, walls, screens, cables,
-and anything too big or fixed in place. Give each object a short specific label
-that tells it apart from the others (for example "white computer mouse", "black
-water bottle"). If two objects are the same kind, add a distinguishing word.
+You get two photos of the same scene from the same camera, a few seconds apart:
+Photo 1 is earlier, Photo 2 is now. List every distinct physical object that a
+small robot gripper could pick up from a table or desk (things like a phone,
+mouse, cup, bottle, pen, stapler, box or toy) in either photo, and say honestly
+which photos it is in: look at the same spot in the other photo before saying
+it is in both. An object that moved a little between the photos is in both.
+Ignore people and hands, furniture, walls, screens, cables, and anything too big
+or fixed in place. Give each object a short specific label that tells it apart
+from the others (for example "white computer mouse", "black water bottle"). If
+two objects are the same kind, add a distinguishing word.
 
-Also judge, from the image and the context given (earlier notes on what the
-person was doing, and recent events), what the person is most likely doing now
-and what they may want or do next. Be specific and grounded in what you see;
-say "no person in view" or "unclear" rather than invent.
+Also judge, from both photos (what changed between them) and the context given
+(earlier notes on what the person was doing, and recent events), what the person
+is most likely doing now and what they may want or do next. Be specific and
+grounded in what you see; say "no person in view" or "unclear" rather than invent.
 
 Answer in JSON with:
-- "objects": a list of {label, box_2d}, where box_2d is [ymin, xmin, ymax, xmax]
-  of a tight box, each normalized to 0-1000 of the image height or width. An
+- "objects": a list of {label, in_photo_1, in_photo_2, box_2d}: in_photo_1 and
+  in_photo_2 say whether the object is visible in each photo, and box_2d is
+  [ymin, xmin, ymax, xmax] of a tight box around it in Photo 2 (in Photo 1 if it
+  is only there), each normalized to 0-1000 of the image height or width. An
   empty list if there are none.
 - "activity": one short sentence on what the person is most likely doing.
 - "likely_next": one short sentence on what they may want or do next, naming
@@ -151,9 +159,11 @@ SCENE_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "label": {"type": "string"},
+                    "in_photo_1": {"type": "boolean"},
+                    "in_photo_2": {"type": "boolean"},
                     "box_2d": {"type": "array", "items": {"type": "integer"}},
                 },
-                "required": ["label", "box_2d"],
+                "required": ["label", "in_photo_1", "in_photo_2", "box_2d"],
                 "additionalProperties": False,
             },
         },
@@ -323,32 +333,42 @@ class ObjectFinder:
         return LineAnswer(found, index, reason, seconds, raw)
 
     async def list_objects(
-        self, image_bgr: NDArray[np.uint8], context: str = ""
+        self,
+        earlier_bgr: NDArray[np.uint8],
+        image_bgr: NDArray[np.uint8],
+        context: str = "",
     ) -> SceneAnswer:
         """Every pickable object in the image, each with a label and a box, plus
         what the person is likely doing and may do next.
 
-        `context` (earlier activity notes, recent events) lets the model reason
-        about what has been happening, not just this one frame.
+        `earlier_bgr` is a photo from a few seconds before: only objects in both
+        photos are listed, which drops passing things and one-off misreads;
+        boxes are always for `image_bgr`. `context` (earlier activity notes,
+        recent events) lets the model reason about what has been happening.
         """
         started = time.perf_counter()
-        instructions = SCENE_INSTRUCTIONS + (
-            f"\nContext:\n{context}" if context else ""
-        )
-        raw = await self._ask(
-            instructions,
-            [("List the objects and judge the activity.", encode_jpeg(image_bgr))],
-            SCENE_SCHEMA,
-            "scene_objects",
-        )
-        seconds = time.perf_counter() - started
         height, width = image_bgr.shape[:2]
+        instructions = SCENE_INSTRUCTIONS
+        if context:
+            instructions += f"\nContext:\n{context}"
+        photos = [
+            ("Photo 1 (earlier).", encode_jpeg(earlier_bgr)),
+            (
+                "Photo 2 (now). List the objects and judge the activity.",
+                encode_jpeg(image_bgr),
+            ),
+        ]
+        raw = await self._ask(instructions, photos, SCENE_SCHEMA, "scene_objects")
+        seconds = time.perf_counter() - started
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
             data = {}
         objects = []
         for entry in data.get("objects", []):
+            # Only what both photos show: drops passing things and misreads.
+            if not (entry.get("in_photo_1") and entry.get("in_photo_2")):
+                continue
             found, _ = _parse_box(entry, width, height)
             if found is not None and found.label.strip():
                 objects.append(found)

@@ -1,8 +1,10 @@
 """Keep the scene memory up to date in the background, and answer questions.
 
 Vision-model calls take seconds, so they run on worker threads: the camera
-loop hands over its newest frame with `offer`, at most one listing runs at a
-time and listings are at least `interval_s` apart, and `poll` folds finished
+loop hands over its newest frame with `offer`, which keeps a snapshot every
+SNAPSHOT_EVERY_S. A listing sends two photos, a kept snapshot and the newest
+frame, and lists only objects in both; at most one runs at a time and they
+start at least `interval_s` apart, and `poll` folds finished
 listings into the memory. Questions typed in the terminal are read on their own
 thread and answered from the memory's facts, also without blocking the camera.
 """
@@ -11,6 +13,7 @@ import asyncio
 import queue
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -22,7 +25,13 @@ from point_and_pick.object_finder import HandIntent, ObjectFinder, SceneAnswer
 from point_and_pick.scene_memory import Item, Observation, SceneMemory
 from point_and_pick.wrist_camera import WristCameraCalibration
 
-DEFAULT_INTERVAL_S = 5.0
+DEFAULT_INTERVAL_S = 15.0
+"""How often a scene listing starts (if the previous one has finished)."""
+SNAPSHOT_EVERY_S = 7.0
+"""How often a frame is kept, to send as the earlier of a listing's two photos."""
+MIN_PHOTO_GAP_S = 5.0
+"""The earlier photo must be at least this much older than the current one."""
+KEPT_SNAPSHOTS = 4
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,9 @@ class SceneWatcher:
         self._answers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="answer")
         self._listing: _Listing | None = None
         self._last_started = -float("inf")
+        self._snapshots: deque[tuple[float, NDArray[np.uint8]]] = deque(
+            maxlen=KEPT_SNAPSHOTS
+        )
         self._pending_answers: list[tuple[str, Future]] = []
         self._intent: Future | None = None
         self.listings_done = 0
@@ -67,19 +79,32 @@ class SceneWatcher:
         captured: float,
         world_from_camera: NDArray[np.float64] | None = None,
     ) -> None:
-        """Start a listing of this frame if none is running and it's time."""
+        """Keep a snapshot every SNAPSHOT_EVERY_S, and start a listing of this
+        frame plus an earlier snapshot if none is running and it's time."""
+        if not self._snapshots or captured - self._snapshots[-1][0] >= SNAPSHOT_EVERY_S:
+            self._snapshots.append((captured, image.copy()))
         if (
             self._listing is not None
             or time.time() - self._last_started < self._interval_s
         ):
             return
+        earlier = next(
+            (
+                snapshot
+                for taken, snapshot in reversed(self._snapshots)
+                if captured - taken >= MIN_PHOTO_GAP_S
+            ),
+            None,
+        )
+        if earlier is None:  # just started: wait for a photo old enough to compare
+            return
         self._last_started = time.time()
         frame = image.copy()
         context = self.memory.context(time.time())
-        future = self._listings.submit(
-            lambda: asyncio.run(self._finder.list_objects(frame, context))
-        )
         pose = np.eye(4) if world_from_camera is None else world_from_camera
+        future = self._listings.submit(
+            lambda: asyncio.run(self._finder.list_objects(earlier, frame, context))
+        )
         self._listing = _Listing(future, pose, captured)
 
     def poll(self) -> WatcherUpdate:
@@ -103,7 +128,9 @@ class SceneWatcher:
                     )
                     for found in answer.objects
                 ]
-                new_items = self.memory.update(observations, listing.captured)
+                new_items = self.memory.update(
+                    observations, listing.captured, listing.world_from_camera[:3, :3]
+                )
                 if self.memory.note_activity(
                     answer.activity, answer.likely_next, listing.captured
                 ):
@@ -194,29 +221,101 @@ class QuestionReader:
                 self._queue.put(line.strip())
 
 
+ITEM_COLOURS = (
+    (230, 120, 30),   # blue
+    (60, 60, 230),    # red
+    (40, 170, 40),    # green
+    (200, 60, 200),   # magenta
+    (0, 140, 255),    # orange
+    (200, 200, 0),    # teal
+    (120, 40, 140),   # purple
+    (40, 100, 160),   # brown
+    (160, 160, 160),  # grey
+    (90, 200, 200),   # olive
+)  # fmt: skip
+"""BGR colours, one per item number (repeating after ten)."""
+PANEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
+PANEL_SCALE = 0.5
+PANEL_LINE_PX = 22
+PANEL_PAD_PX = 8
+PANEL_MAX_LINES = 9
+
+
+def item_colour(number: int) -> tuple[int, int, int]:
+    return ITEM_COLOURS[(number - 1) % len(ITEM_COLOURS)]
+
+
 def draw_memory(image: NDArray[np.uint8], memory: SceneMemory, now: float) -> None:
-    """Thin boxes with item numbers, and the relations in the bottom-left corner."""
-    for item in memory.current(now):
+    """A coloured box per visible item, and a white list box in the bottom-left."""
+    visible = memory.visible()
+    for item in visible:
+        colour = item_colour(item.number)
         x1, y1, x2, y2 = item.box_px
-        cv2.rectangle(image, (x1, y1), (x2, y2), (255, 200, 0), 1)
+        cv2.rectangle(image, (x1, y1), (x2, y2), colour, 2)
+        tag = f"{item.number} {item.label}"
+        (tag_w, tag_h), _ = cv2.getTextSize(tag, PANEL_FONT, PANEL_SCALE, 1)
+        top = max(0, y1 - tag_h - 8)
+        # Keep the label inside the frame when the box touches the right edge.
+        tag_x = max(0, min(x1, image.shape[1] - tag_w - 6))
+        cv2.rectangle(
+            image, (tag_x, top), (tag_x + tag_w + 6, top + tag_h + 8), colour, -1
+        )
         cv2.putText(
             image,
-            f"{item.number} {item.label}",
-            (x1, max(15, y1 - 5)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (255, 200, 0),
+            tag,
+            (tag_x + 3, top + tag_h + 3),
+            PANEL_FONT,
+            PANEL_SCALE,
+            (255, 255, 255),
             1,
         )
-    lines = memory.relations(now)
+    numbers = {item.number for item in visible}
+    lines: list[tuple[str, tuple[int, int, int] | None]] = [
+        (f"{item.number} {item.label}: {item.side()}", item_colour(item.number))
+        for item in visible
+    ]
+    lines += [
+        (text, None)
+        for text in memory.relations(now)
+        if " is between " in text and int(text.split()[0]) in numbers
+    ]
+    _draw_list_box(image, lines[:PANEL_MAX_LINES])
+
+
+def _draw_list_box(
+    image: NDArray[np.uint8], lines: list[tuple[str, tuple[int, int, int] | None]]
+) -> None:
+    """Black text on a white box in the bottom-left; a colour square marks each item."""
+    if not lines:
+        return
+    swatch = PANEL_LINE_PX - 8
+    width = max(
+        cv2.getTextSize(text, PANEL_FONT, PANEL_SCALE, 1)[0][0] for text, _ in lines
+    )
+    box_w = width + swatch + 3 * PANEL_PAD_PX
+    box_h = len(lines) * PANEL_LINE_PX + 2 * PANEL_PAD_PX
     height = image.shape[0]
-    for row, text in enumerate(reversed(lines[:7])):
+    left, top = 10, height - 10 - box_h
+    cv2.rectangle(image, (left, top), (left + box_w, top + box_h), (255, 255, 255), -1)
+    cv2.rectangle(image, (left, top), (left + box_w, top + box_h), (180, 180, 180), 1)
+    for row, (text, colour) in enumerate(lines):
+        baseline = top + PANEL_PAD_PX + (row + 1) * PANEL_LINE_PX - 6
+        text_x = left + PANEL_PAD_PX
+        if colour is not None:
+            cv2.rectangle(
+                image,
+                (text_x, baseline - swatch + 2),
+                (text_x + swatch, baseline + 2),
+                colour,
+                -1,
+            )
         cv2.putText(
             image,
             text,
-            (10, height - 15 - 22 * row),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (255, 200, 0),
-            2,
+            (text_x + swatch + PANEL_PAD_PX, baseline),
+            PANEL_FONT,
+            PANEL_SCALE,
+            (30, 30, 30) if colour is not None else (90, 90, 90),
+            1,
+            cv2.LINE_AA,
         )

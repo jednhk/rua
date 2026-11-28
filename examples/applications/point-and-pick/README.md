@@ -1,8 +1,54 @@
 # Point and Pick
 
-Point at an object with your index finger and the SO-101 finds it with its wrist
-camera and picks it up. This folder is built step by step; step 1, wrist-camera
-calibration, is here so far.
+Point at an object with your index finger, and the SO-101 works out which one
+you mean and goes to get it. Hold out an open hand, and it works out what you
+probably want handed over. A vision model (`gpt-6-luna` by default) keeps a
+running memory of the objects on the table and what you seem to be doing, and
+uses it to fill the gaps.
+
+## What works today
+
+| Part | Status | Script |
+| --- | --- | --- |
+| Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `calibrate_wrist_camera.py` |
+| Camera follows your hand, with Kalman prediction | Works on the arm | `track_hand.py` |
+| Pointing gesture and 3D pointing line | Works | `point_to_table.py` |
+| Point along a line; the arm looks along it, the model boxes the first object | Built; not yet run end to end on the arm | `find_target.py` |
+| Scene memory: objects by direction, relations, your activity, questions | Works on the laptop camera | `laptop_pointing.py` |
+| Hand-over decisions (open palm means give, held object means take) | Decision only; nothing moves yet | `laptop_pointing.py` |
+| Box tracking (OpenCV ViT) | On hold; `--track` | `laptop_pointing.py` |
+| Grasping the chosen object | Not built yet | |
+
+Next steps: a depth scene camera for 3D object positions and pointing, the
+grasp itself, then giving and taking objects from a hand.
+
+## Quick start
+
+You need the shared [Python example environment](../../python/README.md),
+`OPENAI_API_KEY` in `.env`, and two model files (the `models/` folder stays
+out of Git):
+
+```sh
+curl -L -o examples/applications/point-and-pick/models/hand_landmarker.task --create-dirs \
+  https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+curl -L -o examples/applications/point-and-pick/models/vittrack.onnx \
+  https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/object_tracking_vittrack/object_tracking_vittrack_2023sep.onnx
+```
+
+No robot: try pointing, the scene memory and hand-over decisions on the
+laptop camera (see [Without the robot](#without-the-robot-laptop-camera)):
+
+```sh
+uv run --project examples/python examples/applications/point-and-pick/laptop_pointing.py
+```
+
+With the robot: start a release-build station with local cameras for low
+camera lag (see [Step 2](#step-2-follow-your-hand)), calibrate the wrist camera
+([Step 1](#step-1-calibrate-the-wrist-camera)), then work through the steps
+below.
+
+All scripts that move the arm say whether it is still powered when they end
+and ask before turning torque off. Support the arm before you answer.
 
 ## Step 1: calibrate the wrist camera
 
@@ -309,10 +355,19 @@ Anything the arm does (following, sweeping, picking) needs the robot.
 ### Scene memory
 
 While the laptop tool runs, the vision model lists the objects in view every
-few seconds in the background (`--scene-interval-s`, default 5; a listing took
-about 10 s on a cluttered desk). The memory stores each item by its direction
-from the camera and merges repeat sightings: a similar label within 6° is the
-same item. Directions are the reliable part of image geometry, needing only
+15 s in the background (`--scene-interval-s`; a two-photo listing with
+`gpt-6-luna` takes about 11-14 s, roughly $0.20 an hour). The memory stores each item by its direction
+from the camera and merges repeat sightings. Every 7 s a frame is kept; every 15 s
+a listing sends two photos (a kept frame at least 5 s old, and the current
+frame). The model says which photos each object is in and only objects in both
+are kept, which drops things passing through and one-off misreads; boxes are
+for the current frame. From an unmoved camera,
+overlapping boxes are the same object however it's worded; otherwise a similar
+label within 6° is. An object of the same kind that wasn't seen in its old
+spot is treated as moved, and an object listed twice in one answer is dropped.
+Only what the newest listing saw is drawn and used for snapping, so moved
+objects never leave a stale box behind; the longer memory still feeds the
+relations, questions and decisions. Directions are the reliable part of image geometry, needing only
 the lens and the camera's orientation; distances aren't stored on the laptop.
 Numbered boxes, the left-to-right order, each item's immediate neighbours ("3
 phone is between 2 pen and 4 pen") and whether it is left, ahead or right of
