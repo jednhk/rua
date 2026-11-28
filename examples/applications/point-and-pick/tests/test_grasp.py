@@ -117,11 +117,8 @@ class GraspTests(unittest.IsolatedAsyncioTestCase):
                         station=SimpleNamespace(arm=lambda _, arm=arm: arm),
                     ),
                 )
-                with patch.object(grasp, "locate", return_value="camera occluded"):
-                    result = await grasp.TrackNPickTop(ctx)._press_and_close(
-                        "roll", plan
-                    )
-                self.assertEqual(result, "camera occluded")
+                result = await grasp.TrackNPickTop(ctx)._press_and_close("roll", plan)
+                self.assertEqual(result, 0.25)
                 self.assertEqual(len(moves), expected_moves)
                 self.assertEqual(openings, [0.0])
 
@@ -142,14 +139,16 @@ class GraspTests(unittest.IsolatedAsyncioTestCase):
         # WHY: A row crossing the hole measures a wall; it must not narrow the
         # opening below the roll's outside diameter during the closer check.
         async def not_beyond_view(label, grasp_plan, half_width, args):  # noqa: ANN001, ANN202
-            return grasp_plan
+            return grasp_plan, None
 
         with (
             patch.object(
                 skill, "_step_forward_while_beyond_view", side_effect=not_beyond_view
             ),
             patch.object(
-                skill, "_measure_from_pre_grasp", return_value=(0.005, 0.015, 0.0)
+                skill,
+                "_measure_from_pre_grasp",
+                return_value=(0.005, 0.015, 0.0),
             ),
             patch.object(grasp_pose, "_solve", cartesian_solutions),
         ):

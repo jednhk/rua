@@ -18,9 +18,9 @@ The real run:
      more than PRE_GRASP_REFINE_LIMIT_M: probably the wrong thing);
   4. move in along the approach in 2 cm steps;
   5. close (centred on short objects; fixed jaw pressed on first for tall
-     ones); the gripper must stop on something (not close fully);
-  6. lift 6 cm; the gripper must still be held open by the object, and on
-     camera the object must not have shrunk away.
+     ones) until the gripper stops;
+  6. lift 6 cm still gripping, whatever the gripper reads (no held check, no
+     letting go); the result gives the opening and a wrist image.
 
 Every move is capped at 0.5 rad/s and checked; a trip, fault or interruption
 halts. After a miss it opens and backs out to the pre-grasp pose.
@@ -56,7 +56,6 @@ from point_and_pick.skills.arm import (
     same_thing,
 )
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
-from point_and_pick.station_frames import PosedFrame
 
 REFINE_LIMIT_M = 0.04
 PRE_GRASP_REFINE_LIMIT_M = 0.06
@@ -68,8 +67,6 @@ at the top of its view, the fingertips over empty board)."""
 CENTRE_TOLERANCE_M = 0.003
 """Sideways offsets smaller than this are left alone (6 mm left a side grasp
 9 mm off, and its fixed jaw, 8 mm clear, pushed the bottle)."""
-SAME_SIZE_RATIO = 0.75
-"""A held object keeps its image size; left behind it shrinks to ~0.4 in area."""
 WIDTH_TOLERANCE_M = 0.008
 MIN_HALF_WIDTH_M = 0.008
 AXIS_ALIGNED = 0.9
@@ -362,32 +359,28 @@ class _GraspSkill(Skill[GraspInput]):
             return failed
 
         # 6. Press only for an offset grasp, then close until stopped on it.
-        before_lift = await self._press_and_close(label, grasp)
-        if isinstance(before_lift, SkillResult):
-            return before_lift
+        closed = await self._press_and_close(label, grasp)
+        if isinstance(closed, SkillResult):
+            return closed
 
-        # 7. Lift and check.
+        # 7. Lift, still gripping, whatever the gripper reads: no held check
+        # and no letting go.
         failed = await ctx.move(grasp.lift)
         if failed is not None:
-            return _stage(failed, "closed_on_object")
-        lifted = await self._check_held(label, before_lift)
-        if isinstance(lifted, SkillResult):
-            if not lifted.halt:
-                # Slipped: let go and pull back, clear of it.
-                await _gripper(ctx, grasp.opening)
-                if grasp.retreat is not None:
-                    await ctx.move(grasp.retreat)
-            return lifted
-        held, moved_with_gripper, frame = lifted
+            return _stage(failed, "closed")
+        held = await _measured_opening(ctx)
+        frame = await ctx.wrist_frame()
         return SkillResult(
             {
-                "stage_reached": "grasped_and_lifted",
+                "stage_reached": "lifted",
                 "grasp": grasp.description,
                 "grip_mm": [round(v * 1000) for v in grasp.grip_m],
                 "sideways_correction_mm": correction_mm,
-                "gripper_opening": round(held, 3),
-                "moved_with_gripper_on_camera": moved_with_gripper,
-                "next": "holding it 6 cm up; placing is not built yet",
+                "gripper_opening": None if held is None else round(held, 3),
+                "probably_holding": held is not None and held >= HELD_MIN_OPENING,
+                "next": "holding it 6 cm up, gripper closed; look at the wrist "
+                "image to confirm. Put it down with track_n_drop_top or "
+                "track_n_drop_side.",
             },
             cameras={"wrist": frame.jpeg},
         )
@@ -415,16 +408,16 @@ class _GraspSkill(Skill[GraspInput]):
 
     async def _press_and_close(
         self, label: str, grasp: GraspPlan
-    ) -> Located | str | SkillResult:
-        """Press if planned, then close; the gripper must stop on something.
-        Returns the object as seen just before closing (for the lift check)."""
+    ) -> float | SkillResult | None:
+        """Press if planned, then close until the gripper stops; returns its
+        opening. No empty check: it lifts gripping either way (a threshold
+        tuned per object called held things misses and let go of them)."""
         ctx = self._ctx
         if grasp.press is not None:
             pressed = await ctx.move(grasp.press)
             if pressed is not None and pressed.halt:
                 return _stage(pressed, "approach")
             # Stopping short here is expected: the jaw met the object.
-        before_lift = await locate(ctx, Target(label=label))
         closed = await ctx.lease.arm(ctx.arm).set_gripper(CLOSED)
         if closed.outcome in HALT_OUTCOMES:
             return SkillResult(
@@ -433,15 +426,7 @@ class _GraspSkill(Skill[GraspInput]):
                 halt=True,
                 interrupted=closed.outcome is ResultOutcome.INTERRUPTED,
             )
-        opening = await self._gripper_opening(closed)
-        if opening is None or opening < HELD_MIN_OPENING:
-            await self._back_out(grasp)
-            return SkillResult.error(
-                "the gripper closed on nothing (missed); opened and backed out",
-                stage_reached="closed",
-                gripper_opening=None if opening is None else round(opening, 3),
-            )
-        return before_lift
+        return await self._gripper_opening(closed)
 
     async def _centre(
         self, label: str, grasp: GraspPlan, half_width: float, args: GraspInput
@@ -456,8 +441,8 @@ class _GraspSkill(Skill[GraspInput]):
         )
         if isinstance(stepped, SkillResult):
             return stepped
-        grasp = stepped
-        measured = await self._measure_from_pre_grasp(label, grasp)
+        grasp, seen = stepped
+        measured = await self._measure_from_pre_grasp(label, grasp, seen)
         if measured is None:
             return grasp, 0, half_width
         sideways, width, forward = measured
@@ -529,7 +514,7 @@ class _GraspSkill(Skill[GraspInput]):
 
     async def _step_forward_while_beyond_view(
         self, label: str, grasp: GraspPlan, half_width: float, args: GraspInput
-    ) -> GraspPlan | SkillResult:
+    ) -> tuple[GraspPlan, Located | None] | SkillResult:
         """While the object runs off the image's far edge at the pre-grasp
         view, it is further out than planned: shift the plan FORWARD_STEP_M
         out, move to the new pre-grasp pose and look again (at most
@@ -537,10 +522,14 @@ class _GraspSkill(Skill[GraspInput]):
         reads objects 2-4 cm short; cut off at that edge, the forward
         correction can't be measured and the jaws closed on air."""
         ctx = self._ctx
+        # Returns the last sighting from the final pose too, so the pre-grasp
+        # measurement doesn't ask the vision model again (it looked twice).
         for _ in range(MAX_FORWARD_STEPS):
-            found = await locate(ctx, Target(label=label))
-            if isinstance(found, str) or not _beyond_far_edge(ctx, found, grasp):
-                return grasp
+            found = await locate(ctx, Target(label=label), rebox=True)
+            if isinstance(found, str):
+                return grasp, None
+            if not _beyond_far_edge(ctx, found, grasp):
+                return grasp, found
             heading = heading_from_pan_axis(grasp.object_m)
             moved = grasp.object_m + FORWARD_STEP_M * heading
             regrasp = await plan_grasp(
@@ -568,10 +557,10 @@ class _GraspSkill(Skill[GraspInput]):
                 f"{FORWARD_STEP_M * 1000:.0f} mm forward, grip {_mm(regrasp.grip_m)}"
             )
             grasp = regrasp
-        return grasp
+        return grasp, None
 
     async def _measure_from_pre_grasp(
-        self, label: str, grasp: GraspPlan
+        self, label: str, grasp: GraspPlan, seen: Located | None = None
     ) -> tuple[float, float | None, float] | None:
         """(sideways offset of the object from the plan, its width or None),
         from the wrist camera at the pre-grasp pose; None if it can't tell.
@@ -585,7 +574,11 @@ class _GraspSkill(Skill[GraspInput]):
         as 70 mm, which would leave the fixed jaw short of it). Both come from
         the object's outline on the grip point's row (`silhouette.py`), not
         the box: close up a bottle's nearer top widens and skews the box."""
-        found = await locate(self._ctx, Target(label=label), rebox=True)
+        found = (
+            seen
+            if seen is not None
+            else await locate(self._ctx, Target(label=label), rebox=True)
+        )
         if isinstance(found, str):
             return None
         forward = _forward_offset(self._ctx, found, grasp)
@@ -624,82 +617,6 @@ class _GraspSkill(Skill[GraspInput]):
         if self._ctx.motion_log is not None:
             self._ctx.motion_log(f"Pick: {text}")
 
-    async def _check_held(
-        self, label: str, before_lift: Located | str
-    ) -> tuple[float, bool | None, PosedFrame] | SkillResult:
-        """After lifting: is it still held, by the gripper and on camera?
-
-        The gripper: close it again. Empty, it closes fully; holding, it stops
-        at about the same opening. Its reading alone proves nothing: a gripper
-        that stopped on something keeps reporting that opening, even after the
-        object stayed on the table.
-        The camera: looking along the fingers, a held object stays the same
-        size in the image; one left on the table is now farther away and looks
-        smaller (about 0.6 times across after a 6 cm lift).
-
-        The station ignores a repeated close into a jaw it thinks is holding
-        something, so the gripper is stopped first (which resets that) and
-        then closed: without it, a bottle left on the table read as held."""
-        ctx = self._ctx
-        stopped = await ctx.station.arm(ctx.arm).stop()
-        if stopped.outcome in HALT_OUTCOMES:
-            return _stage(
-                check_move(stopped) or SkillResult.error("stop failed"), "lifted"
-            )
-        again = await ctx.lease.arm(ctx.arm).set_gripper(CLOSED)
-        if again.outcome in HALT_OUTCOMES:
-            return SkillResult(
-                {"error": f"gripper {again.outcome}: stop and inspect"},
-                is_error=True,
-                halt=True,
-                interrupted=again.outcome is ResultOutcome.INTERRUPTED,
-            )
-        held = await self._gripper_opening(again)
-        after_lift = await locate(ctx, Target(label=label))
-        moved_with_gripper = None
-        if (
-            isinstance(before_lift, Located)
-            and isinstance(after_lift, Located)
-            and not before_lift.cut_off
-            and not after_lift.cut_off
-        ):
-            # Left on the table it shrinks (now ~6 cm farther); held, it keeps
-            # its size or grows. Only shrinking counts against it: on the real
-            # arm a held extrusion grew and was called left behind, and the
-            # pick let go of it. Cut off at the image edge (held close up, it
-            # fills the view between the fingers) the boxes can't be compared,
-            # so the camera abstains and the gripper's re-close decides.
-            # Size only: a box-overlap test also failed a held 13 mm pen (its
-            # 30 px wide box shifted by half its width) while the gripper
-            # stopped on it at 0.055, and the pick put it back down.
-            moved_with_gripper = (
-                _grown(before_lift.box_px, after_lift.box_px) >= SAME_SIZE_RATIO
-            )
-        frame = (
-            after_lift.frame
-            if isinstance(after_lift, Located)
-            else await ctx.wrist_frame()
-        )
-        empty = held is None or held < HELD_MIN_OPENING
-        if empty or moved_with_gripper is False:
-            return SkillResult(
-                {
-                    "error": "it slipped: after lifting, "
-                    + (
-                        "the gripper closes fully (empty)"
-                        if empty
-                        else "the gripper is stopped by something, but on camera "
-                        "the object stayed behind"
-                    ),
-                    "stage_reached": "lifted",
-                    "gripper_opening": None if held is None else round(held, 3),
-                },
-                is_error=True,
-                cameras={"wrist": frame.jpeg},
-            )
-        assert held is not None
-        return held, moved_with_gripper, frame
-
     async def _gripper_opening(self, result: CommandResult | None) -> float | None:
         """After a gripper command `result`, its opening (0-1), station-scaled."""
         del result  # the record's raw angle isn't scaled for this arm's gripper
@@ -718,7 +635,7 @@ class TrackNPickTop(_GraspSkill):
     kind = "top"
     description = (
         "Pick up an object from above: hover, open, come down onto it, close, "
-        "lift and check. For low or small objects the fingers can close on from "
+        "lift it still gripping. For low or small objects the fingers can close on from "
         "above (blocks, balls, a mouse, things lying down). One call finds or "
         "reuses the wrist box, plans the grasp approach, then "
         "executes that saved plan with these exact settings. Stop on failure."
@@ -731,7 +648,7 @@ class TrackNPickSide(_GraspSkill):
     kind = "side"
     description = (
         "Pick up an upright object from the side: go down to grip_height_mm, "
-        "open, move in with the fingers level, close, lift and check. For tall "
+        "open, move in with the fingers level, close, lift it still gripping. For tall "
         "objects (bottles, cans, cups). Needs a clear path from the robot's side "
         "of the object. One call finds or reuses the wrist box, plans the "
         "grasp approach, then executes that saved plan with these "
@@ -823,15 +740,6 @@ def _planning_half_width(width_m: float | None) -> float:
 
 def _mm(point: np.ndarray) -> list[int]:
     return [round(v * 1000) for v in point]
-
-
-def _grown(
-    before: tuple[int, int, int, int], after: tuple[int, int, int, int]
-) -> float:
-    """Area of `after` over area of `before`: below 1 it shrank."""
-    a = max(1, (before[2] - before[0]) * (before[3] - before[1]))
-    b = max(1, (after[2] - after[0]) * (after[3] - after[1]))
-    return b / a
 
 
 def _silhouette_offset_and_width(

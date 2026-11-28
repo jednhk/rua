@@ -73,8 +73,9 @@ Rules:
   height above the target's top (default 40).
 - If the item is in context_get but not in the wrist view, use look_at on it
   (when offered) before picking; else overview_n_turn towards its side.
-- After a pick reports stage_reached grasped_and_lifted, the arm is holding it;
-  placing is not built yet, so say so.
+- After a pick reports stage_reached lifted, the arm is still gripping 6 cm
+  up; probably_holding and the wrist image say whether the object came with
+  it. Say which, and offer to put it down (track_n_drop_top/side).
 - If a result is an error, stop this request and report it. Never retry
   automatically. A protective halt requires inspection before continuing.
 - End every event with one short sentence: what you decided or did.
