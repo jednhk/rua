@@ -56,6 +56,7 @@ from point_and_pick.skills.arm import (
     same_thing,
 )
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
+from point_and_pick.skills.survey import find_located
 
 REFINE_LIMIT_M = 0.04
 PRE_GRASP_REFINE_LIMIT_M = 0.06
@@ -201,7 +202,9 @@ class _GraspSkill(Skill[GraspInput]):
             return SkillResult.error("grasp preview returned no executable plan")
         if self._ctx.motion_log is not None:
             self._ctx.motion_log("Pick: executing the local grasp plan")
-        return await super().call({**request, "dry_run": False, "plan_id": plan_id})
+        result = await super().call({**request, "dry_run": False, "plan_id": plan_id})
+        result.data.setdefault("found", preview.data.get("found"))
+        return result
 
     async def run(self, args: GraspInput) -> SkillResult:
         ctx = self._ctx
@@ -218,7 +221,18 @@ class _GraspSkill(Skill[GraspInput]):
 
         target = Target(label=args.part) if args.part else args.target
         found = _recent_sighting(ctx, target, joints)
-        if found is None:
+        how_found = "seen just before" if found is not None else "in the current view"
+        if found is None and args.target.label is not None and args.target.box is None:
+            # No fresh sighting: find it here, as find_item does (observe pose,
+            # current view, then the shared context by angle), so a pick is one
+            # agent call instead of find_item and then the pick.
+            searched = await find_located(ctx, args.target.label)
+            if isinstance(searched, SkillResult):
+                return searched
+            found, how_found = searched
+            if args.part:
+                found = await locate(ctx, target)
+        elif found is None:
             found = await locate(ctx, target)
         if isinstance(found, str):
             return SkillResult.error(found, in_wrist_view=False)
@@ -279,6 +293,7 @@ class _GraspSkill(Skill[GraspInput]):
         return SkillResult(
             {
                 "plan_id": plan_id,
+                "found": how_found,
                 "located": found.summary(),
                 "grasp": grasp.description,
                 "grip_height_mm": round(grip_z * 1000),
