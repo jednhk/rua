@@ -60,8 +60,10 @@ from point_and_pick.hand_state import (
 from point_and_pick.laptop_camera import (
     TYPICAL_HORIZONTAL_FOV_DEG,
     LaptopCamera,
+    StationCamera,
     default_device,
     estimated_calibration,
+    horizontal_fov_from_file,
 )
 from point_and_pick.object_finder import (
     FoundObject,
@@ -98,6 +100,7 @@ from point_and_pick.wrist_camera import WristCameraCalibration
 from hebbian_rua.client.environment import load_environment
 
 WINDOW = "laptop pointing"
+CALIBRATION_DIRECTORY = Path(__file__).resolve().parent / "calibration"
 RUNS_DIRECTORY = Path(__file__).resolve().parent / "runs"
 LINE_LENGTH_M = 1.5
 """How far the line is drawn past the fingertip, for the model and the preview."""
@@ -117,6 +120,13 @@ def main(
     hfov_deg: Annotated[
         float, Parameter(help="The camera's horizontal field of view, in degrees.")
     ] = TYPICAL_HORIZONTAL_FOV_DEG,
+    station_camera: Annotated[
+        str | None,
+        Parameter(
+            help="Read this station camera instead (e.g. sim_wrist, sim_scene). "
+            "Its lens comes from calibration/<name>_camera.json when that exists."
+        ),
+    ] = None,
     detection_confidence: Annotated[
         float, Parameter(help="MediaPipe confidence to find a new hand, 0 to 1.")
     ] = DETECTION_CONFIDENCE,
@@ -164,7 +174,15 @@ def main(
     ] = None,
 ) -> None:
     load_environment()
-    camera = LaptopCamera(device or default_device())
+    camera: LaptopCamera | StationCamera
+    if station_camera is not None:
+        camera = StationCamera(station_camera)
+        lens_file = CALIBRATION_DIRECTORY / f"{station_camera}_camera.json"
+        if lens_file.exists():
+            hfov_deg = horizontal_fov_from_file(lens_file)
+            print(f"Lens from {lens_file.name}: {hfov_deg:.1f} deg across")
+    else:
+        camera = LaptopCamera(device or default_device())
     detector = HandDetector(
         detection_confidence=detection_confidence,
         tracking_confidence=tracking_confidence,
@@ -212,9 +230,11 @@ class LaptopSession:
         ask: bool,
         box_tracker: BoxTracker | None,
         events: EventQueue | None = None,
+        read_questions: bool = True,
     ) -> None:
         """With `events`, gestures are published for an agent to decide on
-        (see agent_laptop.py) instead of being decided here."""
+        (see agent_laptop.py) instead of being decided here. With several
+        sessions in one process, only one should read typed questions."""
         self.calibration = calibration
         self.events = events
         self.agent_note: tuple[str, float] | None = None
@@ -227,7 +247,7 @@ class LaptopSession:
         self.watcher = (
             SceneWatcher(finder, calibration, scene_interval_s) if scene else None
         )
-        self.questions = QuestionReader() if scene else None
+        self.questions = QuestionReader() if scene and read_questions else None
         self.follower = BoxFollower(calibration) if scene else None
         self.steady = SteadyLineLock()
         self.waiting_for_release = False

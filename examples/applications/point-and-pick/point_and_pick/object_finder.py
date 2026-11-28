@@ -51,6 +51,24 @@ Answer in JSON with:
   normalized to 0-1000 of the image height or width ([0, 0, 0, 0] if not found)
 """
 
+REBOX_INSTRUCTIONS = """\
+You see a close-up crop from a camera on a robot arm's wrist, enlarged. It
+shows the object described, roughly in the middle. Draw a tight box around
+that one object only: its own visible surfaces, top and sides. Leave out its
+shadow on the table, the robot's grey or black gripper fingers (even where
+they overlap it), and any other object.
+
+Answer in JSON with:
+- found: true if the described object is in the crop, else false
+- label: a few words naming it (empty if not found)
+- box_2d: [ymin, xmin, ymax, xmax] of the tight box, each normalized to 0-1000
+  of the crop height or width ([0, 0, 0, 0] if not found)
+"""
+REBOX_MARGIN = 0.5
+"""Context kept around the first box, as a fraction of its size on each side."""
+REBOX_MIN_SIDE_PX = 640
+"""The crop is enlarged so its longer side is at least this."""
+
 BOX_SCHEMA = {
     "type": "object",
     "properties": {
@@ -341,6 +359,60 @@ class ObjectFinder:
         height, width = image_bgr.shape[:2]
         found, reason = _parse_box(data, width, height)
         return FinderAnswer(found, reason, seconds, raw)
+
+    async def rebox(
+        self,
+        image_bgr: NDArray[np.uint8],
+        box_px: tuple[int, int, int, int],
+        description: str,
+    ) -> FinderAnswer:
+        """Box the object again from an enlarged crop around `box_px`.
+
+        A box drawn on the whole frame at close range often takes in part of
+        the gripper or the shadow; on a crop the model sees the object large
+        and only has to tighten. The answer is in full-image pixels."""
+        height, width = image_bgr.shape[:2]
+        x1, y1, x2, y2 = box_px
+        pad_x = max(round((x2 - x1) * REBOX_MARGIN), 16)
+        pad_y = max(round((y2 - y1) * REBOX_MARGIN), 16)
+        cx1, cy1 = max(x1 - pad_x, 0), max(y1 - pad_y, 0)
+        cx2, cy2 = min(x2 + pad_x, width), min(y2 + pad_y, height)
+        crop = image_bgr[cy1:cy2, cx1:cx2]
+        scale = max(1.0, REBOX_MIN_SIDE_PX / max(crop.shape[:2]))
+        enlarged = cv2.resize(
+            crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+        )
+        started = time.perf_counter()
+        raw = await self._ask(
+            REBOX_INSTRUCTIONS,
+            [(f"Box: {description}", encode_jpeg(enlarged))],
+            BOX_SCHEMA,
+            "rebox",
+        )
+        seconds = time.perf_counter() - started
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return FinderAnswer(None, "the model's answer was not JSON", seconds, raw)
+        box = data.get("box_2d", [])
+        if not data.get("found") or len(box) != 4:
+            return FinderAnswer(
+                None, "the model did not see it in the crop", seconds, raw
+            )
+        ymin, xmin, ymax, xmax = (min(max(int(v), 0), 1000) for v in box)
+        crop_w, crop_h = cx2 - cx1, cy2 - cy1
+        tight = (
+            cx1 + round(xmin / 1000 * crop_w),
+            cy1 + round(ymin / 1000 * crop_h),
+            cx1 + round(xmax / 1000 * crop_w),
+            cy1 + round(ymax / 1000 * crop_h),
+        )
+        if tight[2] - tight[0] < 4 or tight[3] - tight[1] < 4:
+            return FinderAnswer(
+                None, f"the box is too small or inverted: {box}", seconds, raw
+            )
+        found = FoundObject(label=str(data.get("label", "")), box_px=tight)
+        return FinderAnswer(found, "ok", seconds, raw)
 
     async def find_along_line(self, images_bgr: list[NDArray[np.uint8]]) -> LineAnswer:
         """Pick the first object along a drawn pointing line across sweep photos."""

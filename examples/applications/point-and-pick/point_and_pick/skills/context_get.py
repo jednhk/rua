@@ -39,8 +39,11 @@ class ContextGet(Skill[ContextGetInput]):
     )
     input_model = ContextGetInput
 
-    def __init__(self, watcher: SceneWatcher) -> None:
+    def __init__(self, watcher: SceneWatcher, view: str = "") -> None:
+        """`view`: how the scene camera sits, told to the agent with every answer
+        (for example that it faces the robot, so its left is the robot's right)."""
         self._watcher = watcher
+        self._view = view
 
     async def run(self, args: ContextGetInput) -> SkillResult:
         waited = False
@@ -54,9 +57,13 @@ class ContextGet(Skill[ContextGetInput]):
             if not waited:
                 return SkillResult.error(
                     "no new listing arrived in time; answering from memory",
-                    **scene_context(self._watcher.memory, time.time()),
+                    **self._context(),
                 )
-        return SkillResult(scene_context(self._watcher.memory, time.time()))
+        return SkillResult(self._context())
+
+    def _context(self) -> dict[str, object]:
+        context = scene_context(self._watcher.memory, time.time())
+        return {**context, "camera_view": self._view} if self._view else context
 
 
 def scene_context(memory: SceneMemory, now: float) -> dict[str, object]:

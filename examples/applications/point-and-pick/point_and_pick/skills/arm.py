@@ -39,6 +39,15 @@ CONTACT_SPEED_RAD_S = 0.5
 PLAN_FRESH_S = 60.0
 PLAN_MAX_JOINT_CHANGE_RAD = 0.02
 TABLE_HEIGHT_M = 0.0
+EDGE_MARGIN = 5
+"""A box within this (of 1000) of the image edge is cut off."""
+STRAIGHT_DOWN_PX = 20.0
+"""If 5 cm of height spans fewer pixels than this at the object, the camera
+looks (nearly) straight down on it."""
+MAX_HALF_WIDTH_M = 0.035
+"""Cap on the step from an object's near edge to its centre. A tall object seen
+at a slant fills a diagonal box, which overstates its width (a 50 mm bottle's
+box read as 268 px across); anything the gripper can hold is under ~70 mm."""
 FRAME_ATTEMPTS = 5
 HALT_OUTCOMES = {
     ResultOutcome.TRIPPED,
@@ -122,6 +131,8 @@ class ArmContext:
     finder: ObjectFinder
     memory: SceneMemory | None = None
     plans: PlanStore = field(default_factory=PlanStore)
+    last_located: "tuple[float, Located] | None" = None
+    """The latest `locate` result and when, for a live view to draw."""
 
     async def joints(self) -> list[float]:
         return list((await self.station.arm(self.arm).state()).measured_joints)
@@ -174,24 +185,43 @@ class Located:
     box_px: tuple[int, int, int, int]
     box_2d: list[int]
     table_point_m: np.ndarray | None
-    """Where the box's bottom centre meets the table, robot frame; None if the
+    """The object's estimated centre on the table, robot frame; None if the
     pixel's ray doesn't reach the table."""
     frame: PosedFrame
+    width_m: float | None = None
+    """Across the line of sight, capped at 2 * MAX_HALF_WIDTH_M."""
+    height_m: float | None = None
+    """From the box's upper edge; rough (about 1 cm) and an overestimate when
+    seen steeply from above."""
+
+    @property
+    def cut_off(self) -> bool:
+        """The box touches the image edge: part of the object is out of view, so
+        its size and position are not reliable."""
+        ymin, xmin, ymax, xmax = self.box_2d
+        return min(ymin, xmin) <= EDGE_MARGIN or max(ymax, xmax) >= 1000 - EDGE_MARGIN
 
     def summary(self) -> dict[str, object]:
         return {
             "label": self.label,
             "box_2d": self.box_2d,
+            "cut_off_at_image_edge": self.cut_off,
             "table_point_mm": (
                 None
                 if self.table_point_m is None
                 else [round(v * 1000) for v in self.table_point_m]
             ),
+            "width_mm": None if self.width_m is None else round(self.width_m * 1000),
+            "height_mm": None if self.height_m is None else round(self.height_m * 1000),
         }
 
 
-async def locate(ctx: ArmContext, target: Target) -> Located | str:
-    """Find the target in a fresh wrist frame; the reason if it can't be found."""
+async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Located | str:
+    """Find the target in a fresh wrist frame; the reason if it can't be found.
+
+    With `rebox`, a second vision call tightens the box on an enlarged crop
+    around it (one more call, ~3 s): for the close views before a grasp, where
+    the size matters."""
     if target.camera == "scene":
         return (
             "the scene camera is not calibrated to the robot yet: "
@@ -220,6 +250,10 @@ async def locate(ctx: ArmContext, target: Target) -> Located | str:
         if answer.found is None:
             return f"{description!r} is not in the wrist view ({answer.reason})"
         box, label = answer.found.box_px, answer.found.label
+    if rebox:
+        tighter = await ctx.finder.rebox(frame.image_bgr, box, label)
+        if tighter.found is not None:
+            box = tighter.found.box_px
     x1, y1, x2, y2 = box
     box_2d = [
         round(y1 / height * 1000),
@@ -227,18 +261,103 @@ async def locate(ctx: ArmContext, target: Target) -> Located | str:
         round(y2 / height * 1000),
         round(x2 / width * 1000),
     ]
-    return Located(label, box, box_2d, _table_point(ctx, frame, box), frame)
+    geometry = _object_geometry(ctx, frame, box)
+    found = Located(label, box, box_2d, geometry[0], frame, geometry[1], geometry[2])
+    ctx.last_located = (time.time(), found)
+    return found
 
 
-def _table_point(
+def _object_geometry(
     ctx: ArmContext, frame: PosedFrame, box: tuple[int, int, int, int]
-) -> np.ndarray | None:
-    # The bottom centre of the box is where the object meets the table.
-    x1, _, x2, y2 = box
-    origin, direction = ctx.calibration.pixel_ray_in_world(
-        frame.tool, ((x1 + x2) / 2, y2)
+) -> tuple[np.ndarray | None, float | None, float | None]:
+    """The object's centre on the table (robot frame), its width and its height.
+
+    The base is the side of the box towards world-down, which is not always the
+    image bottom: look poses can roll the camera. So: find which way world-down
+    points in the image at the box centre; walk from the centre that way to the
+    box edge (the base nearest the camera); cast that pixel onto the table; then
+    step half the object's width further along the line of sight, to its centre.
+    Measured in the simulator: taking the box's bottom edge instead put a 160 mm
+    bottle 128 mm off when the image was rolled 90 degrees.
+
+    The height: walk from the centre the other way (world-up) to the box edge,
+    and see where that pixel's line of sight passes the object's far side.
+    """
+    x1, y1, x2, y2 = box
+    centre = np.array([(x1 + x2) / 2, (y1 + y2) / 2])
+    on_table = _cast(ctx, frame, tuple(centre))
+    if on_table is None:
+        return None, None, None
+    pixels = ctx.calibration.project_world_points(
+        frame.tool, np.array([on_table, on_table + np.array([0.0, 0.0, 0.05])])
     )
+    down = pixels[0] - pixels[1]  # image direction of world-down here
+    if np.linalg.norm(down) < STRAIGHT_DOWN_PX:
+        # Looking (nearly) straight down: world-down has no reliable image
+        # direction (normalising a 2 px vector sent the base walk the wrong
+        # way, 55 mm off, with a 660 mm "height"). The box centre is the
+        # object's centre; the height can't be seen.
+        return on_table, None, None
+    down /= np.linalg.norm(down)
+    base_pixel = centre + _to_box_edge(box, centre, down) * down
+    origin = ctx.calibration.world_from_camera(frame.tool)[:3, 3]
+    base = _cast(ctx, frame, tuple(base_pixel))
+    if base is None:
+        return None, None, None
+    # The object's width across the line of sight, from the box's extent
+    # perpendicular to world-down in the image.
+    across = abs(down[1]) * (x2 - x1) + abs(down[0]) * (y2 - y1)
+    focal_px = float(ctx.calibration.intrinsics.camera_matrix[0, 0])
+    half_width_m = min(
+        across / 2 / focal_px * float(np.linalg.norm(base - origin)), MAX_HALF_WIDTH_M
+    )
+    away = (base - origin) * [1.0, 1.0, 0.0]
+    if np.linalg.norm(away) < 1e-6:
+        return base, 2 * half_width_m, None
+    away /= np.linalg.norm(away)
+    centre_m = base + half_width_m * away
+    top_pixel = centre - _to_box_edge(box, centre, -down) * down
+    ray_origin, ray = ctx.calibration.pixel_ray_in_world(frame.tool, tuple(top_pixel))
+    height = _height_where_ray_passes(ray_origin, ray, centre_m + half_width_m * away)
+    return centre_m, 2 * half_width_m, height
+
+
+def _to_box_edge(
+    box: tuple[int, int, int, int], start: np.ndarray, direction: np.ndarray
+) -> float:
+    """How far from `start` along unit `direction` the box edge is, in pixels."""
+    x1, y1, x2, y2 = box
+    steps = [
+        ((x2 if direction[0] > 0 else x1) - start[0]) / direction[0]
+        if abs(direction[0]) > 1e-6
+        else np.inf,
+        ((y2 if direction[1] > 0 else y1) - start[1]) / direction[1]
+        if abs(direction[1]) > 1e-6
+        else np.inf,
+    ]
+    return float(min(steps))
+
+
+def _height_where_ray_passes(
+    origin: np.ndarray, ray: np.ndarray, foot: np.ndarray
+) -> float | None:
+    """Height on the vertical line through `foot` nearest to the ray."""
+    up = np.array([0.0, 0.0, 1.0])
+    # Closest points of two lines: foot + h*up and origin + s*ray.
+    a, b, c = 1.0, float(up @ ray), float(ray @ ray)
+    w = foot - origin
+    denominator = a * c - b * b
+    if denominator < 1e-9:
+        return None
+    height = (b * float(w @ ray) - c * float(w @ up)) / denominator
+    return float(height) if height > 0 else None
+
+
+def _cast(
+    ctx: ArmContext, frame: PosedFrame, pixel: tuple[float, float]
+) -> np.ndarray | None:
+    """Where a pixel's line of sight meets the table, or None if it doesn't."""
+    origin, direction = ctx.calibration.pixel_ray_in_world(frame.tool, pixel)
     if direction[2] >= -1e-6:
         return None
-    distance = (TABLE_HEIGHT_M - origin[2]) / direction[2]
-    return origin + distance * direction
+    return origin + (TABLE_HEIGHT_M - origin[2]) / direction[2] * direction

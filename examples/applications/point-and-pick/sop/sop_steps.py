@@ -14,6 +14,10 @@ Steps, in order (each builds on the one before):
   report       collect today's results into report.md
   all          every step above in order, asking before each
 
+Simulator: start sim/start_sim.sh, then export POINT_AND_PICK_CAMERA=sim_wrist
+and POINT_AND_PICK_CALIBRATION=calibration/sim_wrist_camera.json. The direction,
+calibration and sweep steps need the real arm and a real hand.
+
 Every moving step plans first (nothing moves), prints the plan, and moves only
 after you type y. Moves are capped at 0.5 rad/s. Ctrl+C at any time: the arm is
 stopped and you are offered torque off. Results and images go to
@@ -49,9 +53,18 @@ from hebbian_rua.client.contract.station_api import ArmMode
 from hebbian_rua.client.environment import load_environment
 
 APP = Path(__file__).resolve().parents[1]
-RUNS = APP / "runs" / "sop" / datetime.date.today().isoformat()
 ARM_CONFIGS = Path.home() / ".config/rua/so101-arm-configs/arms"
-CAMERA = "wrist"
+CAMERA = os.environ.get("POINT_AND_PICK_CAMERA", "wrist")
+"""The station's wrist camera; the simulator's is sim_wrist (see sim/start_sim.sh)."""
+CALIBRATION = Path(os.environ.get("POINT_AND_PICK_CALIBRATION", CALIBRATION_FILE))
+SIMULATED = CAMERA.startswith("sim_")
+RUNS = (
+    APP
+    / "runs"
+    / "sop"
+    / (datetime.date.today().isoformat() + ("-sim" if SIMULATED else ""))
+)
+"""Today's results; simulator runs go to their own folder, apart from the arm's."""
 MAX_CAMERA_LAG_S = 0.25
 DIRECTION_SECONDS = 15.0
 DIRECTION_MIN_MOVE_M = 0.02
@@ -112,7 +125,7 @@ def print_steps(steps: list[dict[str, object]]) -> None:
 async def arm_session(requested_arm: str | None) -> AsyncIterator[ArmContext]:
     """Lease and power the arm; always stop it and offer torque off afterwards."""
     load_environment()
-    calibration = WristCameraCalibration.load(CALIBRATION_FILE)
+    calibration = WristCameraCalibration.load(CALIBRATION)
     async with StationClient() as station:
         arm = await station.resolve_arm_name(requested_arm)
         try:
@@ -167,7 +180,7 @@ def preflight(requested_arm: ArmOption = None, serial: str | None = None) -> Non
     load_environment()
     checks: dict[str, bool] = {}
     checks["vision API key set"] = bool(os.environ.get("OPENAI_API_KEY"))
-    checks["wrist calibration file"] = CALIBRATION_FILE.is_file()
+    checks[f"wrist calibration file {CALIBRATION.name}"] = CALIBRATION.is_file()
     for name, ok in checks.items():
         log("preflight", ok, check=name)
     _check_joint_signs(serial)
@@ -383,7 +396,7 @@ async def _locate(label: str, requested_arm: str | None) -> None:
             result = await skill.call({"target": {"label": label}})
             images = save_images("locate", result)
             if result.is_error:
-                log("locate", False, label=label, images=images, **result.data)
+                log("locate", False, target=label, images=images, **result.data)
             else:
                 point = result.data.get("table_point_mm")
                 print(f"  Seen at {point} mm (x forward, y left, robot frame).")
@@ -398,7 +411,7 @@ async def _locate(label: str, requested_arm: str | None) -> None:
                 log(
                     "locate",
                     None if error_mm is None else error_mm <= 20,
-                    label=label,
+                    target=label,
                     measured=typed or None,
                     error_mm=error_mm,
                     images=images,
@@ -435,7 +448,7 @@ async def _hover(label: str, requested_arm: str | None) -> None:
                 "hover",
                 result.data.get("stage_reached") == "hover_verified",
                 spot=spot,
-                label=label,
+                target=label,
                 **result.data,
             )
             if result.halt:

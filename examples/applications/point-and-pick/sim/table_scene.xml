@@ -1,0 +1,62 @@
+<!-- Point and Pick test table for the MuJoCo fixture (examples/mujoco_sim).
+
+     The floor is the table (Z = 0, the same table plane the skills assume).
+     Robot frame: X forward from the base, Y to the robot's left, Z up.
+
+     Cameras: the fixture adds "wrist" on the gripper's camera board and serves
+     an overview; this scene adds "scene", a fixed camera across the table
+     looking back at the robot, where a person's laptop or the planned depth
+     camera would be. Because it faces the robot, the robot's left appears on the
+     right of its image.
+
+     Objects are free bodies, so they can be pushed and, later, grasped. Four are
+     in front of the arm; the tin is off to the robot's left, out of the forward
+     wrist view, to test overview_n_turn.
+
+     The visual, sky, floor and light settings follow examples/mujoco_sim/
+     environment.xml (from SO-ARM100 Simulation/SO101/scene.xml, Apache-2.0; see
+     THIRD_PARTY_NOTICES.md). -->
+<mujoco model="point_and_pick_table">
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="160" elevation="-20"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <texture type="2d" name="table" builtin="checker" mark="edge" rgb1="0.62 0.5 0.36" rgb2="0.58 0.46 0.33"
+      markrgb="0.5 0.4 0.3" width="300" height="300"/>
+    <material name="table" texture="table" texuniform="true" texrepeat="8 8" reflectance="0.05"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 3.5" dir="0 0 -1" directional="true"/>
+    <light pos="0.6 0.4 1.2" dir="-0.4 -0.3 -1" diffuse="0.4 0.4 0.4"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="table"/>
+
+    <!-- 0.75 m in front of the base, 0.45 m up, aimed at (0.15, 0, 0.05). -->
+    <camera name="scene" pos="0.75 0 0.45" xyaxes="0 1 0 -0.5547 0 0.832" fovy="60"/>
+
+    <body name="red_cylinder" pos="0.22 0.07 0.046">
+      <freejoint/>
+      <geom type="cylinder" size="0.035 0.045" rgba="0.8 0.1 0.1 1" mass="0.12" friction="1 0.01 0.001"/>
+    </body>
+    <body name="green_bottle" pos="0.26 -0.09 0.08">
+      <freejoint/>
+      <geom type="cylinder" size="0.025 0.08" rgba="0.1 0.6 0.2 1" mass="0.15" friction="1 0.01 0.001"/>
+    </body>
+    <body name="blue_block" pos="0.21 0.0 0.016">
+      <freejoint/>
+      <geom type="box" size="0.03 0.02 0.015" rgba="0.15 0.3 0.85 1" mass="0.05" friction="1 0.01 0.001"/>
+    </body>
+    <body name="white_ball" pos="0.30 0.02 0.025">
+      <freejoint/>
+      <geom type="sphere" size="0.025" rgba="0.95 0.95 0.95 1" mass="0.04" friction="1 0.01 0.001"/>
+    </body>
+    <body name="yellow_tin" pos="0.04 0.26 0.031">
+      <freejoint/>
+      <geom type="cylinder" size="0.035 0.03" rgba="0.9 0.75 0.1 1" mass="0.08" friction="1 0.01 0.001"/>
+    </body>
+  </worldbody>
+</mujoco>

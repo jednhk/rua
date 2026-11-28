@@ -1,0 +1,324 @@
+"""Plan grasp poses for an object on the table: from above (top) or from the side.
+
+What the simulator showed about the SO-101 gripper and arm:
+- The arm swings in a vertical plane through the shoulder-pan axis, which is
+  at x = 38.8 mm, not the world origin; aiming from the origin left objects off
+  the centre line 7-11 mm short. So every pose's approach lies in the plane
+  through the pan axis and that pose's own position.
+- The tool point is at the very ends of the fingertips; tool +Z points from
+  palm to fingertips; the jaws close along tool X
+  (profiles/so101-soft-gripper-camera-assembly.toml, measured on the model).
+- The fixed jaw never moves: its inner face is at tool x = +5 mm. Opening
+  swings only the other jaw, in an arc that comes down from above. So the
+  object goes against the fixed jaw, not centred on the tool point, and the
+  gripper opens only as far as the object needs (opened wide, the jaw landed
+  on top of a 30 mm block instead of beside it).
+- The gripper stops at first contact, so it doesn't push the object across a
+  gap onto the fixed jaw: before closing, the hand slides PRESS_M past touching.
+- Jaws close sideways (horizontal, across the approach): that is the width the
+  camera measures, since it looks along the approach, and it suits things
+  standing on a table. The orientation is given to the station in full (tool Z
+  = approach, tool X = sideways), because its jaw-yaw convention shifts with
+  the tilt.
+
+For each tilt (best first: most vertical for a top grasp, most level for a
+side grasp) and each side for the fixed jaw, the station solves the grip pose,
+then the approach from PRE_GRASP_M back (every STEP_M, so the fingers slide in
+rather than swing in on a joint-space path), the press and a lift LIFT_M up,
+each with its own IK, limit, self-collision and table checks.
+"""
+
+import uuid
+from dataclasses import dataclass
+from itertools import product
+from typing import Literal
+
+import numpy as np
+
+from hebbian_rua import StationClient
+from hebbian_rua.client.contract.station_api import (
+    PosePreviewCandidate,
+    PreviewPose,
+    ProjectedPoseOutcome,
+    QuaternionOrientation,
+)
+
+GraspKind = Literal["top", "side"]
+
+PAN_AXIS_XY_M = np.array([0.0388, 0.0])
+"""Where the shoulder-pan axis meets the table, robot frame (from the model)."""
+TILTS_DEG: dict[GraspKind, tuple[int, ...]] = {
+    "top": (0, 10, 20, 30, 40),
+    "side": (90, 80, 70, 60, 50),
+}
+"""Approach tilts from straight down to try, best first."""
+FIXED_JAW_SIDES = (1.0, -1.0)
+"""Tool X along +sideways (robot's left of the heading) or -sideways."""
+FIXED_JAW_INNER_FACE_M = 0.005
+JAW_CLEARANCE_M = 0.008
+"""Gap left between the object and the fixed jaw on the way in."""
+PRESS_M = 0.004
+"""How far past touching the fixed jaw is pressed against the object."""
+CLOSED_GAP_M = 0.010
+GAP_PER_RAD_M = 0.081
+"""Jaw gap near the fingertips: about 10 mm closed, plus this per radian."""
+OPEN_ANGLE_RAD = 1.5
+"""The profile's open_position_radians (opening 1)."""
+OPEN_MARGIN_M = 0.012
+"""Room left on the moving jaw's side on the way in."""
+MIN_OPENING = 0.3
+TRANSIT_UP_M = 0.08
+PRE_GRASP_M = 0.08
+STEP_M = 0.02
+LIFT_M = 0.06
+EXACT_WITHIN_M = 0.045
+"""Approach points closer than this to the grip pose must be solved exactly;
+the pre-grasp point may be a little off."""
+MAX_POSITION_ERROR_M = 0.003
+MAX_ORIENTATION_ERROR_RAD = np.radians(3)
+LOOSE_POSITION_ERROR_M = 0.01
+LOOSE_ORIENTATION_ERROR_RAD = np.radians(5)
+
+
+@dataclass(frozen=True)
+class GraspPlan:
+    kind: GraspKind
+    grip_m: np.ndarray
+    """Where the tool point goes: off the object's centre, towards the fixed jaw."""
+    object_m: np.ndarray
+    """The object's centre at the height the fingers close."""
+    tilt_deg: int
+    fixed_jaw_side: float
+    transit: list[float]
+    """Joints TRANSIT_UP_M above the pre-grasp pose, in the grasp orientation,
+    if the arm reaches there (else the pre-grasp pose): the wrist turns up
+    here, clear of things nearby (turning on the way down to a side grasp hit
+    a 160 mm bottle)."""
+    path: list[list[float]]
+    """Joints from the pre-grasp pose to the grip pose, every STEP_M."""
+    press: list[float]
+    """Joints with the fixed jaw pressed against the object."""
+    lift: list[float]
+    """Joints LIFT_M straight up from the pressed pose."""
+    pre_grasp_m: np.ndarray
+    opening: float
+    """How far to open (0-1): enough for the object, no more."""
+
+    @property
+    def description(self) -> str:
+        side = "left" if self.fixed_jaw_side > 0 else "right"
+        return (
+            f"{self.kind}: fingers {self.tilt_deg} deg from straight down, jaws "
+            f"closing sideways (fixed jaw on the {side}), open to "
+            f"{self.opening:.2f}, in from {PRE_GRASP_M * 100:.0f} cm back"
+        )
+
+    def table(self) -> list[dict[str, object]]:
+        """The plan's steps, for the agent and the person."""
+        mm = [round(v * 1000) for v in self.grip_m]
+        return [
+            {"step": 1, "action": f"open the gripper to {self.opening:.2f}"},
+            {
+                "step": 2,
+                "action": f"turn the wrist {TRANSIT_UP_M * 100:.0f} cm above the "
+                "pre-grasp pose, then go down to it",
+                "tool_mm": [round(v * 1000) for v in self.pre_grasp_m],
+            },
+            {
+                "step": 3,
+                "action": "check it is centred with the wrist camera, correct once",
+            },
+            {
+                "step": 4,
+                "action": f"move in along the approach in {len(self.path) - 1} steps",
+                "tool_mm": mm,
+            },
+            {
+                "step": 5,
+                "action": "slide the fixed jaw against it, close; check the "
+                "gripper stopped on the object",
+            },
+            {
+                "step": 6,
+                "action": f"lift {LIFT_M * 100:.0f} cm; check it is still held and "
+                "moved with the gripper on camera",
+            },
+        ]
+
+
+def heading_from_pan_axis(point_m: np.ndarray) -> np.ndarray:
+    """Horizontal unit vector from the pan axis towards `point_m`."""
+    heading = point_m[:2] - PAN_AXIS_XY_M
+    heading = heading / max(float(np.linalg.norm(heading)), 1e-6)
+    return np.array([heading[0], heading[1], 0.0])
+
+
+def sideways_unit(point_m: np.ndarray) -> np.ndarray:
+    """Horizontal, across the heading, towards the robot's left of it."""
+    heading = heading_from_pan_axis(point_m)
+    return np.array([-heading[1], heading[0], 0.0])
+
+
+def approach_direction(point_m: np.ndarray, tilt_deg: float) -> np.ndarray:
+    """Unit vector palm-to-fingertips: tilted from straight down towards the
+    heading from the pan axis."""
+    tilt = np.radians(tilt_deg)
+    return np.sin(tilt) * heading_from_pan_axis(point_m) + np.cos(tilt) * np.array(
+        [0.0, 0.0, -1.0]
+    )
+
+
+def opening_for(width_m: float) -> float:
+    """Gripper opening (0-1) that clears an object `width_m` wide on both sides."""
+    gap_m = width_m + JAW_CLEARANCE_M + OPEN_MARGIN_M
+    angle = (gap_m - CLOSED_GAP_M) / GAP_PER_RAD_M
+    return float(np.clip(angle / OPEN_ANGLE_RAD, MIN_OPENING, 1.0))
+
+
+def tool_rotation(point_m: np.ndarray, tilt_deg: float, side: float) -> np.ndarray:
+    """Tool axes as columns: X = jaws' closing line (sideways), Z = approach."""
+    z = approach_direction(point_m, tilt_deg)
+    x = side * sideways_unit(point_m)
+    return np.column_stack([x, np.cross(z, x), z])
+
+
+async def plan_grasp(
+    station: StationClient,
+    arm: str,
+    kind: GraspKind,
+    object_m: np.ndarray,
+    half_width_m: float,
+    fixed_jaw: Literal["left", "right"] | None = None,
+) -> GraspPlan | str:
+    """The best grasp plan for an object centred at `object_m` (its height is
+    where the fingers close), or why there is none. `fixed_jaw`: which side of
+    the object (as seen from the robot) the fixed jaw goes; the station doesn't
+    know about other objects, and a jaw coming down beside a taller neighbour
+    hits it (seen in the simulator: a trip)."""
+    offset = half_width_m + JAW_CLEARANCE_M - FIXED_JAW_INNER_FACE_M
+    sides = {None: FIXED_JAW_SIDES, "left": (1.0,), "right": (-1.0,)}[fixed_jaw]
+    for tilt, side in product(TILTS_DEG[kind], sides):
+        # The grip point's own heading sets the sideways direction, which sets
+        # the grip point: a few rounds settle it.
+        grip_m = object_m
+        for _ in range(3):
+            grip_m = object_m + side * sideways_unit(grip_m) * offset
+        closing = side * sideways_unit(grip_m)
+        approach = approach_direction(grip_m, tilt)
+        steps = round(PRE_GRASP_M / STEP_M)
+        points = [
+            grip_m - approach * PRE_GRASP_M * (1 - k / steps) for k in range(steps + 1)
+        ]
+        press_point = grip_m - closing * (JAW_CLEARANCE_M + PRESS_M)
+        lift_point = press_point + np.array([0.0, 0.0, LIFT_M])
+        poses = [*points, press_point, lift_point]
+        answers = await _solve(
+            station,
+            arm,
+            [(point, tool_rotation(point, tilt, side)) for point in poses],
+            exact=[
+                float(np.linalg.norm(point - grip_m)) <= EXACT_WITHIN_M
+                for point in poses
+            ],
+        )
+        if any(answer is None for answer in answers):
+            continue
+        joints = [answer for answer in answers if answer is not None]
+        # Turn the wrist higher up if the arm reaches there; else at the
+        # pre-grasp pose (straight down, 17 cm up is out of reach).
+        transit_point = points[0] + np.array([0.0, 0.0, TRANSIT_UP_M])
+        (transit,) = await _solve(
+            station,
+            arm,
+            [(transit_point, tool_rotation(transit_point, tilt, side))],
+            [False],
+        )
+        return GraspPlan(
+            kind=kind,
+            grip_m=grip_m,
+            object_m=object_m,
+            tilt_deg=tilt,
+            fixed_jaw_side=side,
+            transit=joints[0] if transit is None else transit,
+            path=joints[:-2],
+            press=joints[-2],
+            lift=joints[-1],
+            pre_grasp_m=points[0],
+            opening=opening_for(2 * half_width_m),
+        )
+    tilts = TILTS_DEG[kind]
+    return (
+        f"no exact {kind} grasp at {[round(v * 1000) for v in object_m]} mm with the "
+        f"fingers {tilts[-1]}-{tilts[0]} deg from straight down (or its pre-grasp, "
+        "approach, press or lift is out of reach)"
+    )
+
+
+def quaternion_xyzw(rotation: np.ndarray) -> list[float]:
+    """Unit quaternion (x, y, z, w) of a rotation matrix."""
+    m = rotation
+    trace = float(np.trace(m))
+    if trace > 0:
+        s = 2.0 * np.sqrt(trace + 1.0)
+        q = [
+            (m[2, 1] - m[1, 2]) / s,
+            (m[0, 2] - m[2, 0]) / s,
+            (m[1, 0] - m[0, 1]) / s,
+            0.25 * s,
+        ]
+    else:
+        i = int(np.argmax(np.diag(m)))
+        j, k = (i + 1) % 3, (i + 2) % 3
+        s = 2.0 * np.sqrt(1.0 + m[i, i] - m[j, j] - m[k, k])
+        q = [0.0, 0.0, 0.0, (m[k, j] - m[j, k]) / s]
+        q[i] = 0.25 * s
+        q[j] = (m[j, i] + m[i, j]) / s
+        q[k] = (m[k, i] + m[i, k]) / s
+    norm = float(np.linalg.norm(q))
+    return [float(v) / norm for v in q]
+
+
+async def _solve(
+    station: StationClient,
+    arm: str,
+    poses: list[tuple[np.ndarray, np.ndarray]],
+    exact: list[bool],
+) -> list[list[float] | None]:
+    """Joints for each (position, tool rotation), or None unless the station
+    solved it exactly (or nearly, where `exact` is False)."""
+    ids = [str(uuid.uuid4()) for _ in poses]
+    candidates = [
+        PosePreviewCandidate(
+            id=candidate_id,
+            pose=PreviewPose(
+                position=[float(v) for v in position],
+                orientation=QuaternionOrientation(quaternion=quaternion_xyzw(rotation)),
+            ),
+        )
+        for candidate_id, (position, rotation) in zip(ids, poses, strict=True)
+    ]
+    results = {
+        result.id: result
+        for result in (await station.arm(arm).preview_poses(candidates)).results
+    }
+    solutions: list[list[float] | None] = []
+    for candidate_id, strict in zip(ids, exact, strict=True):
+        result = results[candidate_id]
+        outcome = (
+            result.answer.projection.outcome
+            if result.answer.status == "projected"
+            else None
+        )
+        position_limit = MAX_POSITION_ERROR_M if strict else LOOSE_POSITION_ERROR_M
+        angle_limit = (
+            MAX_ORIENTATION_ERROR_RAD if strict else LOOSE_ORIENTATION_ERROR_RAD
+        )
+        if (
+            isinstance(outcome, ProjectedPoseOutcome)
+            and outcome.pose.position_error_meters <= position_limit
+            and outcome.pose.orientation_error_radians <= angle_limit
+        ):
+            solutions.append(list(outcome.pose.joints))
+        else:
+            solutions.append(None)
+    return solutions

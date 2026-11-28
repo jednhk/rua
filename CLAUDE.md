@@ -153,6 +153,28 @@ measurements. Keep it current when behaviour changes.
 
 ### Gotchas that cost time
 
+- `locate` once took the box's bottom edge as the object's base. A rolled look
+  pose (yaw 90) put a 160 mm bottle 128 mm off. It now walks from the box centre
+  towards image world-down, then steps to the centre by half the width (capped
+  at 35 mm). In the sim: 10 mm mean, 16 mm worst. Measure against ground truth
+  (`/tmp/point-and-pick-sim/objects.json`), not the scene file: the folded start
+  pose pushed an object.
+- Sim (`sim/start_sim.sh`): set `MUJOCO_GL=egl` (the fixture's OSMesa default
+  isn't installed); the first run fetches the MJCF model and can fail
+  transiently; station camera names are `sim_wrist`, `sim_scene`, `sim_overview`.
+
+- Grasping (`grasp_pose.py`, measured in the sim): the fixed jaw never moves
+  (inner face at tool x = +5 mm) and the tool point is at the fingertips, so
+  put the object against the fixed jaw, not centred on the tool point. The
+  moving jaw swings down from above: open only as wide as needed. The gripper
+  stops at first contact, so press the fixed jaw onto the object before
+  closing. Aim from the pan axis (x = 38.8 mm), not the origin. Give the full
+  orientation (tool Z = approach, X = closing line): the station's jaw-yaw
+  convention shifts with tilt. A stopped gripper keeps reporting its opening
+  after the object is gone: close again to check.
+- Vision widths are rough and usually too wide (often the 70 mm cap); too wide
+  drives a jaw into the object. Straight-down views give no world-down image
+  direction: treat a world-down vector under ~20 px as straight down.
 - After any `so101 setup`, check `joint_signs` in the arm's `setup.toml`. One
   arm came out with shoulder pan and wrist roll mirrored (`[-1,1,1,1,-1]`). It
   broke calibration and would swing the arm the wrong way. Verify with a

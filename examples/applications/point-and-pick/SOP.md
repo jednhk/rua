@@ -157,12 +157,65 @@ writes the report; the steps can also be run one by one as below.
 - **Result:** `runs/sop/<date>/report.md`, with every result and the mean and
   worst locate error. Send it with the images beside it.
 
+## 3a. Rehearse in the simulator (no arm needed)
+
+MuJoCo runs the same arm model behind the same station and checks, with a wrist
+camera on the gripper, a fixed scene camera across the table, and five objects
+(green bottle, red cylinder, blue block, white ball; a yellow tin off to the
+robot's left). Use it to tune the overview pose and to practise steps 5-7.
+
+1. Terminal 1: `sim/start_sim.sh`. It starts the station and MuJoCo and writes
+   exact calibrations (`calibration/sim_wrist_camera.json`,
+   `calibration/sim_scene_camera.json`). Leave it running. A MuJoCo window
+   shows the arm and table (mouse: left-drag rotates, right-drag pans, scroll
+   zooms; double-click an object, then Ctrl+right-drag pushes it). Closing the
+   window leaves the sim running; `SIM_HEADLESS=1` skips it.
+   `sim/start_sim.sh --watch` also opens the scene and wrist cameras side by
+   side with the trackers (scene listings, box follower, hand detection);
+   `--watch --no-scene` skips the vision-model calls (~$0.20/h per camera).
+   Typed questions are answered from the scene camera's memory.
+2. Terminal 2:
+   ```sh
+   export POINT_AND_PICK_CAMERA=sim_wrist
+   export POINT_AND_PICK_CALIBRATION=calibration/sim_wrist_camera.json
+   sop/sop.sh preflight
+   sop/sop.sh overview
+   sop/sop.sh locate --label "green bottle"
+   sop/sop.sh hover --label "green bottle"
+   ```
+   Results go to `runs/sop/<date>-sim/`, apart from the arm's.
+
+| Works in the sim | Needs the real arm |
+| --- | --- |
+| preflight, overview, locate, hover, `agent_arm.py` | direction (push by hand), calibration check, sweep (needs a real hand) |
+
+Notes:
+- **Ground truth:** the sim writes every object's true position (mm, robot
+  frame, then its turn in degrees) to `/tmp/point-and-pick-sim/objects.json`
+  about once a second; type the x, y when `locate` asks for your measurement.
+- **Answer `k` (keep holding) at the torque-off prompt.** With torque off, the
+  simulated arm falls onto the table and pushes objects, just as a real arm would.
+- Call the red object "red cylinder": the vision model won't accept "mug" for
+  a plain cylinder.
+- Measured on 2026-11-28: `locate` 10 mm mean, 16 mm worst (8 views); `hover`
+  verified on the bottle; the overview pose turned the right way both sides
+  but planned only approximately (`within_tolerance: false`) and looked over
+  the nearby objects, so tune `POSITIONS_M` / `TILT_UP_DEG` here first.
+
 ## 4. After the steps: the agent
 
 Once steps 1-7 pass, the same skills can be driven by the agent:
 `agent_arm.py`, then type requests such as "look to the left for a cup" or
 "pick up the black bottle". The agent goes through the same dry-run gate
 (a move needs a fresh, single-use plan) and stops on any trip.
+
+`--scene-camera` gives the agent `context_get` (the items on the table by
+number, label and side, and what the person seems to be doing), from a scene
+camera: `sim_scene` in the simulator (or `export
+POINT_AND_PICK_SCENE_CAMERA=sim_scene`), a local device such as `/dev/video0`
+on the bench. Then "what's on the table?" and "pick item 2" work. Only the
+wrist camera steers the arm: an item is found again in the wrist view by name,
+because the scene camera is not calibrated to the robot.
 
 ## 5. Ending a session
 
@@ -200,7 +253,7 @@ grip, and the camera check after lifting) needs.
 
 | Step | Command | Moves? |
 | --- | --- | --- |
-| 0 Station | `sop/start_station.sh` | no |
+| 0 Station | `sop/start_station.sh` (sim: `sim/start_sim.sh`) | no |
 | 1 Preflight | `sop/sop.sh preflight` | no |
 | 2 Direction | `sop/sop.sh direction` | no (you push it) |
 | 3 Calibration | `sop/sop.sh calibration` | no |

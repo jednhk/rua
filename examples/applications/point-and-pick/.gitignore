@@ -4,3 +4,4 @@ calibration/
 models/
 # Saved results from find_target.py.
 runs/
+traces/

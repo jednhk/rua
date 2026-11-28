@@ -8,27 +8,30 @@ uses it to fill the gaps.
 
 **With the arm, follow [SOP.md](SOP.md)**: a step-by-step bring-up with a
 script for every step (`sop/sop.sh`).
+Without the arm, `sim/start_sim.sh` runs a MuJoCo arm with a wrist camera, a
+scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 
 ## What works today
 
 | Part | Status | Script |
 | --- | --- | --- |
-| Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `agent_laptop.py`, `agent_arm.py` | Run the agent on the laptop camera, or on the arm with typed requests |
-| `point_and_pick/skills/` | Skills (`base`), the router joining them with RUA tools, events, the agent loop, `context_get`, arm skills (`arm`, `motion`) |
-| `point_and_pick/overview_pose.py` | The raised, tilted-up look pose for `overview_n_turn` (first version, to tune) |
-| `calibrate_wrist_camera.py` |
+| One command: station (real arm or simulator), scene + wrist views, agent prompt | Works in the simulator; the real-arm path is untested | `./run.sh` |
+| Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `calibrate_wrist_camera.py` |
 | Camera follows your hand, with Kalman prediction | Works on the arm | `track_hand.py` |
 | Pointing gesture and 3D pointing line | Works | `point_to_table.py` |
 | Point along a line; the arm looks along it, the model boxes the first object | Built; not yet run end to end on the arm | `find_target.py` |
-| Scene memory: objects by direction, relations, your activity, questions | Works on the laptop camera | `laptop_pointing.py` |
+| Scene memory: objects by direction, relations, your activity, questions | Works on the laptop camera and the simulated scene camera | `laptop_pointing.py` |
 | Hand-over decisions (open palm means give, held object means take) | Decision only; nothing moves yet | `laptop_pointing.py` |
 | Box tracking (OpenCV ViT) | On hold; `--track` | `laptop_pointing.py` |
 | Agent with skills (`context_get`, gesture events) on the laptop | Works; tested live with `gpt-6-luna` | `agent_laptop.py` |
-| Agent arm skills (`locate`, `overview_n_turn`, `track_n_pick` to hover) | Built; dry-run gate tested with a fake arm; untested on the arm | `agent_arm.py` |
-| Grasping the chosen object | Not built yet | |
+| Agent on the arm: `context_get` (scene camera), `locate`, `overview_n_turn` | Works in the simulator; untested on the arm | `agent_arm.py` |
+| Top pick (`track_n_pick_top`) | Lifted a block in the simulator, guided by the wrist camera; objects turned on the table not handled yet | `agent_arm.py` |
+| Side pick (`track_n_pick_side`) | Plans, but trips on the way in (stops safely); not working yet | `agent_arm.py` |
+| Placing | Not built yet | |
 
-Next steps: a depth scene camera for 3D object positions and pointing, the
-grasp itself, then giving and taking objects from a hand.
+Next steps: the side pick, turned objects, scene camera calibrated to the
+robot (triangulation with the wrist camera), then giving and taking objects
+from a hand.
 
 ## Quick start
 
@@ -462,7 +465,16 @@ send the agent events instead of the agent polling.
 | `gesture_detected` | event to the agent | (sent by the camera loop) | `pointing` with the item pointed at, or `hand_held_out` with a hand close-up; both carry the scene context |
 | `locate` | tool, looks | `target` | in view, box (0-1000), table point in mm, wrist image |
 | `overview_n_turn` | tool, moves | `direction_deg` (robot frame, + = robot's right), `target`, steps | found, turn, wrist image |
-| `track_n_pick` | tool, moves | `target` | stage reached, located box; stops at the hover pose for now |
+| `track_n_pick_top` | tool, moves | `target`, `grip_height_mm` (optional), `fixed_jaw` | stage reached, grip, gripper opening, held on camera, stage trace |
+| `track_n_pick_side` | tool, moves | `target`, `grip_height_mm`, `fixed_jaw` | as above |
+
+The agent chooses top (low, small things) or side (tall upright things), the
+grip height and the side for the fixed jaw (which doesn't open), or declines.
+A pick hovers and checks, opens only as wide as needed, comes in along the
+approach with the object against the fixed jaw, presses, closes, lifts 6 cm,
+then checks it is held twice: the gripper closes again (empty, it closes
+fully) and on camera the object kept its size. `track_n_pick` (hover only)
+remains for the SOP's hover step.
 
 A target is one of `{"item": 3}`, `{"label": "black bottle"}` or
 `{"box": [ymin, xmin, ymax, xmax], "camera": "wrist"}`. Scene-camera boxes are
@@ -481,8 +493,9 @@ Safety, in code rather than in the prompt:
 Run it:
 - `agent_laptop.py`: laptop camera, no robot. Point or hold a hand out still;
   the agent's reply is printed and shown on screen.
-- `agent_arm.py`: the arm, typed requests ("look left for a cup", "find the
-  black bottle"). Untested on the arm; tune `point_and_pick/overview_pose.py`
+- `agent_arm.py`: the arm, typed requests ("what's on the table?", "pick up the
+  blue block"). `./run.sh` starts it with the station, both camera views and
+  `context_get`. Untested on the arm; tune `point_and_pick/overview_pose.py`
   (the raised, tilted-up pose) first.
 
 ## Code layout
@@ -522,5 +535,12 @@ Run it:
 | `point_and_pick/line_sweep.py` | Plans camera stops along a pointing line: turn-to-look, or travel as a fallback |
 | `point_and_pick/object_finder.py` | Vision-model box: one marked image, or the first object along a line across photos |
 | `point_and_pick/joint_stream.py` | Joint stream with keepalive; always stops on exit |
+| `run.sh` | One command: real arm or simulator, views, agent prompt |
+| `agent_arm.py`, `agent_laptop.py` | The agent on the arm (typed requests, `--scene-camera`, `--watch`) or the laptop camera |
+| `point_and_pick/skills/` | Skills (`base`), the router joining them with RUA tools, events, the agent loop, `context_get`, arm skills (`arm`, `motion`), picks (`grasp`) |
+| `point_and_pick/grasp_pose.py` | Station-checked grasp poses: approach, press, lift; the gripper's measured geometry |
+| `point_and_pick/overview_pose.py` | The raised, tilted-up look pose for `overview_n_turn` (first version, to tune) |
+| `sim/` | MuJoCo rehearsal: table scene with objects and a scene camera, runner, exact calibrations, `start_sim.sh`, `watch_cameras.py` |
+| `sop/` | The bring-up procedure's scripts (see SOP.md) |
 
 Calibration files are per arm and stay out of Git (see `.gitignore`).

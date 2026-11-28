@@ -41,6 +41,17 @@ Rules:
   (nothing moves; read the plan), then with dry_run=false and that plan_id.
 - Never move the arm toward the person. Give and take are decisions only for
   now: say what you would do.
+- To pick something up, choose the tool from what it is and what is around it
+  (look at the wrist image and context_get): track_n_pick_top for low or small
+  things the fingers can close on from above (blocks, balls, a mouse);
+  track_n_pick_side for tall upright things (bottles, cans, cups), with
+  grip_height_mm on the body, below any neck or lid. The fixed jaw doesn't open
+  and comes down right beside the object: set fixed_jaw to the side with clear
+  space, away from tall neighbours. Decline, and say why, if the gripper can't
+  take it: wider than about 60 mm where it would be held, too heavy, fragile,
+  liquid that could spill, or boxed in on both sides.
+- After a pick reports stage_reached grasped_and_lifted, the arm is holding it;
+  placing is not built yet, so say so.
 - If a result is an error, read it and try at most one different approach. If
   a call halts, stop and say what happened.
 - End every event with one short sentence: what you decided or did.

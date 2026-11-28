@@ -26,10 +26,14 @@ async def offer_release(station: StationClient, arm: str) -> None:
         print(f"The station stopped the arm: {state.active_trip}")
     print("The arm is still powered and holding its pose.")
     # No lease is held any more, so blocking on the terminal is harmless.
-    answer = input(  # noqa: ASYNC250
-        "Support the arm, then press Enter to turn torque off "
-        "(or type k to keep it holding): "
-    )
+    try:
+        answer = input(  # noqa: ASYNC250
+            "Support the arm, then press Enter to turn torque off "
+            "(or type k to keep it holding): "
+        )
+    except EOFError:  # no one at the terminal to support it: keep holding
+        print("\nNo answer: the arm keeps holding.")
+        return
     if answer.strip().lower() != "k":
         result = await station.arm(arm).disable()
         print(f"Torque off: {result.outcome}")

@@ -218,10 +218,16 @@ class TrackNPick(Skill[TrackNPickInput]):
             return SkillResult.error(
                 found, hint="if it may be out of the wrist view, try overview_n_turn"
             )
-        if found.table_point_m is None:
-            return SkillResult.error(
-                "can't tell where it meets the table from this view",
-                located=found.summary(),
+        if found.table_point_m is None or found.cut_off:
+            return SkillResult(
+                {
+                    "error": "can't place it reliably from this view (cut off at "
+                    "the image edge, or not on the table)",
+                    "located": found.summary(),
+                    "hint": "move the camera so the whole object is in view",
+                },
+                is_error=True,
+                cameras={"wrist": found.frame.jpeg},
             )
         look = await plan_look_pose(
             ctx.station,
