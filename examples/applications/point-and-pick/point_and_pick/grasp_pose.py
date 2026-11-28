@@ -10,13 +10,13 @@ What the simulator showed about the SO-101 gripper and arm:
   (profiles/so101-soft-gripper-camera-assembly.toml, measured on the model).
 - The fixed jaw never moves: its inner face is at tool x = +5 mm. Opening
   swings only the other jaw, in an arc that comes down from above. So the
-  object goes against the fixed jaw, not centred on the tool point, and the
-  gripper opens only as far as the object needs (opened wide, the jaw landed
-  on top of a 30 mm block instead of beside it).
+  tool point is not the midpoint of the open jaws. For short objects, centre
+  that gap over the object and let the moving jaw push it onto the fixed jaw.
+  Tall objects stay beside the fixed jaw to avoid tipping them.
 - A side grasp goes in past the object's centre (SIDE_DEPTH_FRACTION): the
   moving jaw must close on the far half, opposite the fixed jaw.
 - The gripper stops at first contact, so it doesn't push the object across a
-  gap onto the fixed jaw: before closing, the hand slides PRESS_M past touching.
+  gap reliably: tall objects use a slide PRESS_M past touching before closing.
 - Jaws close sideways (horizontal, across the approach): that is the width the
   camera measures, since it looks along the approach, and it suits things
   standing on a table. The orientation is given to the station in full (tool Z
@@ -47,6 +47,10 @@ from hebbian_rua.client.contract.station_api import (
 )
 
 GraspKind = Literal["top", "side"]
+GraspStrategy = Literal["centred", "offset_and_press"]
+
+SHORT_HEIGHT_WIDTH_RATIO = 1.5
+# Objects below this aspect ratio may slide onto the fixed jaw on closing.
 
 JAWS_FLIPPED = os.environ.get("POINT_AND_PICK_JAWS_FLIPPED", "") == "1"
 """Set POINT_AND_PICK_JAWS_FLIPPED=1 for an arm whose gripper is mounted half a
@@ -104,8 +108,11 @@ LOOSE_ORIENTATION_ERROR_RAD = np.radians(5)
 @dataclass(frozen=True)
 class GraspPlan:
     kind: GraspKind
+    strategy: GraspStrategy
+    # Full measured height, distinct from the height where fingers close.
+    object_height_m: float | None
     grip_m: np.ndarray
-    """Where the tool point goes: off the object's centre, towards the fixed jaw."""
+    """Tool point accounting for the open jaw midpoint or the fixed jaw's edge."""
     object_m: np.ndarray
     """The object's centre at the height the fingers close."""
     tilt_deg: int
@@ -117,10 +124,10 @@ class GraspPlan:
     a 160 mm bottle)."""
     path: list[list[float]]
     """Joints from the pre-grasp pose to the grip pose, every STEP_M."""
-    press: list[float]
-    """Joints with the fixed jaw pressed against the object."""
+    press: list[float] | None
+    """Fixed-jaw press pose; absent for a centred close."""
     lift: list[float]
-    """Joints LIFT_M straight up from the pressed pose."""
+    """Joints LIFT_M straight up from the closing pose."""
     retreat: list[float] | None
     """Joints PRE_GRASP_M back along the approach from the lift pose, if
     reachable: where to go after a miss or a slip, so the next move doesn't
@@ -133,7 +140,7 @@ class GraspPlan:
     def description(self) -> str:
         side = "left" if self.fixed_jaw_side > 0 else "right"
         return (
-            f"{self.kind}: fingers {self.tilt_deg} deg from straight down, jaws "
+            f"{self.kind}, {self.strategy}: fingers {self.tilt_deg} deg from straight down, jaws "
             f"closing sideways (fixed jaw on the {side}), open to "
             f"{self.opening:.2f}, in from {PRE_GRASP_M * 100:.0f} cm back"
         )
@@ -160,8 +167,13 @@ class GraspPlan:
             },
             {
                 "step": 5,
-                "action": "slide the fixed jaw against it, close; check the "
-                "gripper stopped on the object",
+                "action": (
+                    "close from the centred gap until stalled; check the gripper "
+                    "stopped on the object"
+                    if self.strategy == "centred"
+                    else "slide the fixed jaw against it, close; check the "
+                    "gripper stopped on the object"
+                ),
             },
             {
                 "step": 6,
@@ -227,12 +239,16 @@ async def plan_grasp(
     half_width_m: float,
     fixed_jaw: Literal["left", "right"] | None = None,
     rim_wall_m: float | None = None,
+    *,
+    object_height_m: float | None = None,
 ) -> GraspPlan | str:
     """The best grasp plan for an object centred at `object_m` (its height is
     where the fingers close), or why there is none. `fixed_jaw`: which side of
     the object (as seen from the robot) the fixed jaw goes; the station doesn't
     know about other objects, and a jaw coming down beside a taller neighbour
-    hits it (seen in the simulator: a trip)."""
+    hits it (seen in the simulator: a trip). Short objects use a centred open
+    gap without pressing; unknown heights and explicit rim grasps keep the
+    offset-and-press approach."""
     # A rim grasp (a ring, a tape roll, a cup): close across the wall at the
     # fixed jaw's edge, one jaw outside, the other in the hole, instead of
     # across the middle, where the jaws fell into the hole and closed on
@@ -241,7 +257,23 @@ async def plan_grasp(
     outer_radius_m = half_width_m
     if rim_wall_m is not None:
         half_width_m = rim_wall_m / 2
-    offset = half_width_m + JAW_CLEARANCE_M - FIXED_JAW_INNER_FACE_M
+    strategy: GraspStrategy = (
+        "centred"
+        if rim_wall_m is None
+        and object_height_m is not None
+        and 0 < object_height_m < SHORT_HEIGHT_WIDTH_RATIO * 2 * half_width_m
+        else "offset_and_press"
+    )
+    behind_tips_m = half_width_m if kind == "side" else 0.0
+    opening = opening_for(2 * half_width_m, behind_tips_m)
+    # Centre the actual open gap, not the tool point near the fixed jaw.
+    lever_m = max(GAP_PER_RAD_M - behind_tips_m, GAP_PER_RAD_M / 2)
+    gap_m = CLOSED_GAP_M + opening * OPEN_ANGLE_RAD * lever_m
+    offset = (
+        gap_m / 2 - FIXED_JAW_INNER_FACE_M
+        if strategy == "centred"
+        else half_width_m + JAW_CLEARANCE_M - FIXED_JAW_INNER_FACE_M
+    )
     rim_shift = 0.0 if rim_wall_m is None else outer_radius_m - rim_wall_m / 2
     # The wrist camera rides on the gripper at tool +Y. Asking for tool X
     # along +sideways keeps +Y up and towards the base (the camera on top,
@@ -272,9 +304,15 @@ async def plan_grasp(
         points = [
             grip_m - approach * PRE_GRASP_M * (1 - k / steps) for k in range(steps + 1)
         ]
-        press_point = grip_m - closing * (JAW_CLEARANCE_M + PRESS_M)
-        lift_point = press_point + np.array([0.0, 0.0, LIFT_M])
-        poses = [*points, press_point, lift_point]
+        press_point = (
+            grip_m - closing * (JAW_CLEARANCE_M + PRESS_M)
+            if strategy == "offset_and_press"
+            else None
+        )
+        lift_point = (grip_m if press_point is None else press_point) + np.array(
+            [0.0, 0.0, LIFT_M]
+        )
+        poses = [*points, *([] if press_point is None else [press_point]), lift_point]
         answers = await _solve(
             station,
             arm,
@@ -302,19 +340,19 @@ async def plan_grasp(
         )
         return GraspPlan(
             kind=kind,
+            strategy=strategy,
+            object_height_m=object_height_m,
             grip_m=grip_m,
             object_m=object_m,
             tilt_deg=tilt,
             fixed_jaw_side=side,
             transit=joints[0] if transit is None else transit,
-            path=joints[:-2],
-            press=joints[-2],
+            path=joints[: len(points)],
+            press=None if press_point is None else joints[-2],
             lift=joints[-1],
             retreat=retreat,
             pre_grasp_m=points[0],
-            opening=opening_for(
-                2 * half_width_m, half_width_m if kind == "side" else 0.0
-            ),
+            opening=opening,
         )
     tilts = TILTS_DEG[kind]
     return (

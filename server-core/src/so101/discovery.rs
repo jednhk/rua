@@ -91,7 +91,9 @@ fn apply_motion_overrides(path: &Path, profile: &mut RobotProfile) -> anyhow::Re
     Ok(())
 }
 
-fn read_camera_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::Result<T> {
+fn read_optional_config<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> anyhow::Result<T> {
     match std::fs::read_to_string(path) {
         Ok(content) => {
             toml::from_str(&content).with_context(|| format!("Cannot parse {}", path.display()))
@@ -99,6 +101,12 @@ fn read_camera_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> an
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
     }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GripperOverrides {
+    force_fraction: Option<f64>,
 }
 
 fn registered_cameras(
@@ -112,11 +120,11 @@ fn registered_cameras(
     let mut cameras = BTreeMap::new();
     if let Some(registry) = arm_directory.parent().and_then(Path::parent) {
         let mut defaults: BTreeMap<String, BTreeMap<String, String>> =
-            read_camera_file(&registry.join("camera-defaults.toml"))?;
+            read_optional_config(&registry.join("camera-defaults.toml"))?;
         cameras.extend(defaults.remove(model).unwrap_or_default());
     }
     let overrides: BTreeMap<String, String> =
-        read_camera_file(&arm_directory.join("cameras.toml"))?;
+        read_optional_config(&arm_directory.join("cameras.toml"))?;
     cameras.extend(overrides);
     cameras.retain(|_, identity| identity != "none");
     Ok(cameras)
@@ -170,6 +178,16 @@ impl RegisteredController {
             .context("SO-101 base profile has no gripper")?;
         gripper.closed_position_radians = setup.gripper.closed_position_radians;
         gripper.open_position_radians = setup.gripper.open_position_radians;
+        let overrides_path = self.directory.join("gripper.toml");
+        let overrides: GripperOverrides = read_optional_config(&overrides_path)?;
+        if let Some(force) = overrides.force_fraction {
+            ensure!(
+                force.is_finite() && force > 0.0 && force <= 1.0,
+                "{}: force_fraction must be finite and in (0, 1]",
+                overrides_path.display()
+            );
+            gripper.force_fraction = force;
+        }
         Ok(profile)
     }
 }

@@ -146,10 +146,15 @@ Current state and next steps in detail: `examples/applications/point-and-pick/HA
    from wrist-camera board views), wrist-camera calibration, phone scene camera
    over LiveKit placed in the robot frame (`calibrate_scene_camera.py`), a top
    pick that lifted an extrusion.
-2. Next: centred close for short objects (height < ~1.5x width): centre the
-   gripper, open to clear the object, close until the gripper stalls, no
-   press step; keep offset-and-press for tall narrow objects. Choose
-   automatically from the measured size.
+2. Implemented, real-arm attempt reached closing but missed: centred close for short objects
+   (height < ~1.5x width). Centre the open jaw gap, open to clear the object,
+   close until the gripper stalls, no press step. Tall narrow objects and
+   unknown heights keep offset-and-press; `rim_wall_mm` is an explicit override.
+   Choice uses the full measured height, distinct from the grip height.
+   Wrist frames and tracking now rescale to the calibrated resolution when
+   LiveKit changes stream size. User instruction: once Luna acquires the item
+   in the wrist view, never ask the phone to find it again, even on retries or
+   lost tracking. The phone remains preview-only for the rest of the session.
 3. Then the ~3 cm forward shortfall of both cameras (measure against the
    ChArUco board), and the pan zero (~3 deg at one pose, inconsistent at
    another).

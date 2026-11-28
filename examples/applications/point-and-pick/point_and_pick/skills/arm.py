@@ -19,6 +19,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -33,6 +34,7 @@ from hebbian_rua.client.contract.station_api import (
 )
 from hebbian_rua.client.station_client import Lease
 from hebbian_rua.client.station_types import CommandResult, ResultOutcome
+from point_and_pick.camera_intrinsics import fit_to_size
 from point_and_pick.kinematics import ArmKinematics
 from point_and_pick.object_finder import ObjectFinder, encode_jpeg
 from point_and_pick.scene_camera import (
@@ -40,7 +42,6 @@ from point_and_pick.scene_camera import (
     SceneSource,
     box_centre,
 )
-from point_and_pick.scene_camera import triangulate as triangulate_rays
 from point_and_pick.scene_memory import SceneMemory
 from point_and_pick.silhouette import object_mask
 from point_and_pick.skills.base import SkillInput, SkillResult
@@ -170,6 +171,8 @@ class ArmContext:
     scene: SceneSource | None = None
     """A scene camera calibrated to the robot, if there is one: scene positions
     and triangulation with the wrist camera."""
+    phone_search_locked: bool = False
+    motion_log: Callable[[str], None] | None = None
     last_located: "tuple[float, Located] | None" = None
     """The latest `locate` result and when, for a live view to draw."""
     tracker: "WristTracker | None" = None
@@ -191,7 +194,13 @@ class ArmContext:
         for _ in range(FRAME_ATTEMPTS):
             frame = await grab_posed_frame(self.station, self.arm, self.camera)
             if frame is not None:
-                return frame
+                lens = self.calibration.intrinsics
+                image = fit_to_size(
+                    frame.image_bgr, lens.image_width, lens.image_height
+                )
+                if image is frame.image_bgr:
+                    return frame
+                return replace(frame, image_bgr=image, jpeg=encode_jpeg(image))
         raise RuntimeError("no still wrist frame: the arm kept moving")
 
     async def clear_of_table(self) -> SkillResult | None:
@@ -220,7 +229,9 @@ class ArmContext:
             )
         return await self.move(list(outcome.pose.joints))
 
-    async def travel(self, joints: list[float]) -> SkillResult | None:
+    async def travel(
+        self, joints: list[float], *, max_speed_rad_s: float = CONTACT_SPEED_RAD_S
+    ) -> SkillResult | None:
         """Move to a pose away from the table (hover, look): roll first if it's a big roll.
 
         Look poses can differ by more than half a turn of wrist roll, and in
@@ -235,12 +246,14 @@ class ArmContext:
             if state.tool is not None and state.tool.position[2] >= LOW_TOOL_M:
                 rolled = list(current)
                 rolled[WRIST_ROLL] = joints[WRIST_ROLL]
-                failed = await self.move(rolled)
+                failed = await self.move(rolled, max_speed_rad_s=max_speed_rad_s)
                 if failed is not None:
                     return failed
-        return await self.move(joints)
+        return await self.move(joints, max_speed_rad_s=max_speed_rad_s)
 
-    async def move(self, joints: list[float]) -> SkillResult | None:
+    async def move(
+        self, joints: list[float], *, max_speed_rad_s: float = CONTACT_SPEED_RAD_S
+    ) -> SkillResult | None:
         """Move at the capped speed; None if it completed unlimited, else the failure.
 
         An arm can rest a hair outside a joint limit, and a target that keeps
@@ -251,7 +264,7 @@ class ArmContext:
         targets = list(joints)
         for _ in range(len(targets) + 1):
             result = await self.lease.arm(self.arm).move_to_joints(
-                targets, max_joint_speed=CONTACT_SPEED_RAD_S
+                targets, max_joint_speed=min(max_speed_rad_s, CONTACT_SPEED_RAD_S)
             )
             match = OUT_OF_RANGE.search(result.detail or "")
             if result.outcome is not ResultOutcome.REJECTED or match is None:
@@ -418,16 +431,13 @@ class Located:
         }
 
 
-async def locate(
-    ctx: ArmContext, target: Target, rebox: bool = False, triangulate: bool = False
-) -> Located | str:
+async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Located | str:
     """Find the target in a fresh wrist frame; the reason if it can't be found.
 
     With `rebox`, a second vision call tightens the box on an enlarged crop
     around it (one more call, ~3 s): for the close views before a grasp, where
-    the size matters. With `triangulate` and a calibrated scene camera, the
-    object is also boxed in the newest scene frame and the two lines of sight
-    give its centre in 3D."""
+    the size matters. Once found, the wrist owns acquisition: further phone
+    item searches are disabled for this context, including after a miss."""
     if target.camera == "scene":
         return (
             "the scene camera is not calibrated to the robot yet: "
@@ -465,6 +475,7 @@ async def locate(
             if answer.found is None:
                 return f"{description!r} is not in the wrist view ({answer.reason})"
             box, label = answer.found.box_px, answer.found.label
+    ctx.phone_search_locked = True
     if rebox and tracked is None:
         tighter = await ctx.finder.rebox(frame.image_bgr, box, label)
         if tighter.found is not None:
@@ -480,20 +491,6 @@ async def locate(
     ]
     geometry = object_geometry(ctx.calibration, frame.tool, box, frame.image_bgr)
     found = Located(label, box, box_2d, geometry[0], frame, geometry[1], geometry[2])
-    if triangulate and ctx.scene is not None:
-        seen = await find_in_scene(ctx, label)
-        if isinstance(seen, SceneSighting):
-            crossing = triangulate_rays(
-                ctx.calibration.pixel_ray_in_world(frame.tool, box_centre(box)),
-                seen.ray,
-            )
-            if crossing is not None:
-                found = replace(
-                    found,
-                    triangulated_m=crossing[0],
-                    ray_gap_m=crossing[1],
-                    scene_point_m=seen.table_point_m,
-                )
     ctx.last_located = (time.time(), found)
     return found
 
@@ -512,6 +509,8 @@ class SceneSighting:
 async def find_in_scene(ctx: ArmContext, description: str) -> SceneSighting | str:
     """Box the object in the newest scene-camera frame (then tighten the box on
     a crop) and place it in the robot frame; the reason if not."""
+    if ctx.phone_search_locked:
+        return "the item was acquired in the wrist view; further phone item searches are disabled"
     if ctx.scene is None:
         return "no scene camera calibrated to the robot"
     image = ctx.scene.latest()

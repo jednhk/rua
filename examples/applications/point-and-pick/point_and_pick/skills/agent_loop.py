@@ -39,8 +39,14 @@ a request:
 
 Rules:
 - Use context_get when you need the current state of the table.
-- Every skill that moves the arm is called twice: first with dry_run=true
-  (nothing moves; read the plan), then with dry_run=false and that plan_id.
+- Call the chosen top/side pick skill directly once with the target and grip
+  settings. It owns target geometry, grasp approach and execution internally with
+  immutable settings. Do not call locate first for a pick or supply dry_run
+  or plan_id. Turn skills still use dry_run=true, then false with plan_id.
+  locate only detects and returns a box; it never starts PD or moves the arm.
+  Do not centre the camera or move to a watch pose before picking. No separate
+  pose-check call is needed; joint solving and motion protection remain internal.
+  Never search the phone after wrist acquisition.
 - Never move the arm toward the person. Give and take are decisions only for
   now: say what you would do.
 - To pick something up, choose the tool from what it is and what is around it
@@ -58,8 +64,8 @@ Rules:
   (when offered) before picking; else overview_n_turn towards its side.
 - After a pick reports stage_reached grasped_and_lifted, the arm is holding it;
   placing is not built yet, so say so.
-- If a result is an error, read it and try at most one different approach. If
-  a call halts, stop and say what happened.
+- If a result is an error, stop this request and report it. Never retry
+  automatically. A protective halt requires inspection before continuing.
 - End every event with one short sentence: what you decided or did.
 """
 
@@ -91,9 +97,26 @@ class AgentLoop:
 
         adapter = OpenAIRobotTools(self.router)  # type: ignore[arg-type]
         revisions = {}
+        state_text = ""
         if self.router.robot is not None:
-            revisions = dict((await self.router.observe()).revisions)
+            observation = await self.router.observe()
+            revisions = dict(observation.revisions)
+            state_text = observation.text
         pending: list = [_event_message(event)]
+        if state_text:
+            pending.insert(
+                0,
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Current robot state (locally read data):\n"
+                            + state_text,
+                        }
+                    ],
+                },
+            )
         async with AsyncOpenAI() as client:
             for _ in range(self.max_rounds):
                 response = await client.responses.create(
@@ -115,8 +138,7 @@ class AgentLoop:
                         "HALT " if result.halt else "ERROR " if result.is_error else ""
                     )
                     self.log(
-                        f"  agent -> {result.call.name}({result.call.arguments}) "
-                        f"=> {flag}{result.text[:300]}"
+                        f"  result {result.call.name} => {flag}{result.text[:300]}"
                     )
                 if turn.should_stop:
                     await self._close_turn(
@@ -127,6 +149,13 @@ class AgentLoop:
                         "stop. Say in one sentence what happened.",
                     )
                     return "Stopped: a call halted. Inspect the arm before continuing."
+                if any(result.is_error for result in turn.results):
+                    return await self._close_turn(
+                        client,
+                        adapter,
+                        turn.messages,
+                        "The action failed. Do not retry or call any tools. Briefly report the failure.",
+                    )
                 pending = turn.messages
             # Out of rounds: hand back the last results first. A conversation
             # left on unanswered tool calls makes the next request fail (seen:

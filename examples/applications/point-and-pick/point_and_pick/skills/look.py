@@ -4,8 +4,8 @@ Needs a scene camera calibrated to the robot. The scene camera boxes the
 object (then tightens the box on a crop) and places it in the robot frame;
 the wrist camera is turned at it using only shoulder pan and wrist flex (as
 when following a hand: the tool doesn't travel). Then the wrist camera boxes
-it again and the two lines of sight are triangulated: its centre in 3D,
-without assuming it stands on the table, plus how well the two cameras agree.
+it again. Once acquired there, subsequent item searches and grasp refinement
+use only the wrist camera; the phone remains a preview.
 
 Moves the arm, so it runs as a dry run first (the turn, in degrees, and a
 plan_id), then the real run with that plan_id.
@@ -51,8 +51,8 @@ class LookAt(Skill[LookAtInput]):
         "Turn the wrist camera to look at an object the scene camera sees (by "
         "item number or label): turning only the shoulder and wrist if that "
         "frames it, else moving to a look pose. Then "
-        "boxes it with both cameras and triangulates its centre in mm. Use it "
-        "before picking something the wrist camera can't see. Dry run first "
+        "acquires it in the wrist view, then disables further phone item searches. "
+        "Use only before wrist acquisition; afterwards use locate or a pick skill. Dry run first "
         "(dry_run=true: nothing moves; returns the turn and a plan_id), then "
         "dry_run=false with that plan_id."
     )
@@ -171,7 +171,10 @@ class LookAt(Skill[LookAtInput]):
                         "expected": f"{seen.label} near pixel "
                         f"({pixel[0]:.0f}, {pixel[1]:.0f})",
                     },
-                    {"step": 2, "action": "box it in both cameras; triangulate"},
+                    {
+                        "step": 2,
+                        "action": "acquire it in the wrist view; stop phone item searches",
+                    },
                 ],
                 "note": "nothing moved; run again with dry_run=false and this plan_id",
             },
@@ -189,9 +192,7 @@ class LookAt(Skill[LookAtInput]):
             failed = await step()
             if failed is not None:
                 return failed
-        found = await locate(
-            ctx, Target(label=str(plan.payload["label"])), rebox=True, triangulate=True
-        )
+        found = await locate(ctx, Target(label=str(plan.payload["label"])), rebox=True)
         if isinstance(found, str):
             return SkillResult.error(
                 f"turned, but the wrist camera doesn't see it: {found}"

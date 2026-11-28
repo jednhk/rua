@@ -13,7 +13,7 @@ offered, so every motion goes through a skill and its dry-run check.
 """
 
 import asyncio
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 
 from hebbian_rua import RobotToolCall, RobotToolResult, RobotTools, RobotToolSpec
 from hebbian_rua.client.llm.types import RobotObservation
@@ -29,6 +29,7 @@ class SkillRouter:
         skills: Sequence[Skill],
         robot: RobotTools | None = None,
         robot_tools: Collection[str] = DEFAULT_ROBOT_TOOLS,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         self._skills = {skill.name: skill for skill in skills}
         self.robot = robot
@@ -37,6 +38,7 @@ class SkillRouter:
         if clash:
             raise ValueError(f"Skill names clash with robot tools: {sorted(clash)}")
         self._motion = asyncio.Lock()
+        self._log = log
 
     @property
     def tools(self) -> list[RobotToolSpec]:
@@ -64,11 +66,13 @@ class SkillRouter:
         results: list[RobotToolResult] = []
         halted = False
         for call in calls:
-            if halted:
+            if halted and call.name != "stop":
                 results.append(
-                    _result(call, SkillResult.error("skipped: an earlier call halted"))
+                    _result(call, SkillResult.error("skipped: an earlier call failed"))
                 )
                 continue
+            if self._log is not None:
+                self._log(f"agent -> {call.name}({call.arguments})")
             if call.name in self._skills:
                 result = _result(call, await self._run_skill(call))
             elif call.name in self._robot_tools and self.robot is not None:
@@ -85,7 +89,7 @@ class SkillRouter:
                         available=[t.name for t in self.tools],
                     ),
                 )
-            halted = result.halt or result.interrupted
+            halted = halted or result.halt or result.interrupted or result.is_error
             results.append(result)
         return results
 

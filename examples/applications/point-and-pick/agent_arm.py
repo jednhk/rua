@@ -153,6 +153,7 @@ async def _run(
             ) as lease:
                 await power_on(station, arm)
                 ctx = ArmContext(station, lease, arm, camera, calibration, finder)
+                ctx.motion_log = print
                 if TRACKER_MODEL.is_file():
                     # Between steps the tracker answers "where is it" while it
                     # is confident, instead of a vision-model call.
@@ -195,7 +196,10 @@ async def _run(
                 if watch:
                     _background(_show_views(ctx, scene), "camera window")
                 router = SkillRouter(
-                    skills, robot=RobotTools(station, lease, arm, [camera])
+                    skills,
+                    robot=RobotTools(station, lease, arm, [camera]),
+                    robot_tools={"stop"},
+                    log=print,
                 )
                 agent = AgentLoop(router, model=agent_model)
                 print("Type a request and press Enter. Ctrl+C to quit.")

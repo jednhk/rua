@@ -10,9 +10,8 @@
 #         sop/start_station.sh --rebuild
 #         sop/start_station.sh --phone   LiveKit mode, so a phone can join as the
 #                     scene camera (cargo run -p hebbian-rua-cli -- phone-invite scene).
-#                     The wrist camera then goes through LiveKit too: measured
-#                     ~230 ms old frames at ~12.6 fps (release build), against
-#                     26-85 ms at 20 fps local-only. Needs LIVEKIT_* in .env.
+#                     Wrist snapshots still come directly from USB capture;
+#                     the phone uses the room. Needs LIVEKIT_* in .env.
 # Leave it running in its own terminal; Ctrl+C stops the station.
 set -euo pipefail
 

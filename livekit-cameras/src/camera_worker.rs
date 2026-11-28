@@ -32,9 +32,7 @@ pub(super) async fn supervise(
     stopped: CancellationToken,
 ) {
     let name = camera.name();
-    if room.is_none() {
-        snapshots.register_local_frames(name);
-    }
+    snapshots.register_local_frames(name);
     let mut backoff = Backoff::new(Duration::from_secs(3));
     while !stopped.is_cancelled() {
         let lookup = tokio::select! {
@@ -124,9 +122,7 @@ async fn run_capture(
                 let Some(frame) = frames.borrow_and_update().clone() else {
                     continue;
                 };
-                if room.is_none() {
-                    snapshots.store_local_frame(camera.name(), &frame);
-                }
+                snapshots.store_local_frame(camera.name(), &frame);
                 if matches!(state, ActiveCapture::ReceivingFrames(_)) {
                     continue;
                 }

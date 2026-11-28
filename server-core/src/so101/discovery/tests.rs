@@ -190,6 +190,73 @@ open_position_radians = 1.2
 }
 
 #[test]
+fn registered_gripper_force_reaches_driver_without_changing_endpoints() {
+    let fixture = RegistryFixture::new();
+    let entry = fixture.register("ARM_A");
+    let matches = match_controllers(&[port("/dev/a", Some("ARM_A"))], &fixture.0).unwrap();
+    let selected = select_controller(&matches, None).unwrap();
+    let baseline = selected.load_profile(&profiles()).unwrap().gripper.unwrap();
+    let overrides = entry.join("gripper.toml");
+    std::fs::write(&overrides, "force_fraction = 0.12\n").unwrap();
+    let profile = selected.load_profile(&profiles()).unwrap();
+    let calibration_root = fixture.0.join("calibration");
+    install_calibration(
+        &entry.join("calibration.json"),
+        profile.feetech().unwrap(),
+        "arm",
+        &calibration_root,
+    )
+    .unwrap();
+    let config = controller_config(
+        &profile,
+        "arm",
+        JointLimitSource::Calibration,
+        &calibration_root,
+    )
+    .unwrap();
+    let gripper = profile.gripper.unwrap();
+    assert_eq!(
+        gripper.closed_position_radians,
+        baseline.closed_position_radians
+    );
+    assert_eq!(
+        gripper.open_position_radians,
+        baseline.open_position_radians
+    );
+    assert_eq!(
+        config
+            .feetech
+            .as_ref()
+            .unwrap()
+            .gripper
+            .as_ref()
+            .unwrap()
+            .force_fraction,
+        0.12
+    );
+    for invalid in [
+        "force_fraction = 0.0",
+        "force_fraction = -0.1",
+        "force_fraction = 1.01",
+        "force_fraction = nan",
+        "force_fracton = 0.12",
+    ] {
+        std::fs::write(&overrides, invalid).unwrap();
+        assert!(selected.load_profile(&profiles()).is_err(), "{invalid}");
+    }
+    std::fs::remove_file(&overrides).unwrap();
+    assert_eq!(
+        selected
+            .load_profile(&profiles())
+            .unwrap()
+            .gripper
+            .unwrap()
+            .force_fraction,
+        baseline.force_fraction
+    );
+}
+
+#[test]
 fn native_setup_inherits_unset_settings_from_the_profile() {
     let fixture = RegistryFixture::new();
     let entry = fixture.register("ARM_A");

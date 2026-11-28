@@ -11,13 +11,14 @@ cameras are calibrated to the robot: the wrist camera (on the gripper) and a
 phone over LiveKit, mounted behind and above the robot (`phone_scene`). A top
 pick lifted a 30x30 mm aluminium extrusion 6 cm. Three later tries at a red
 tape roll (48 mm across, 24 mm tall, 5 mm wall) missed: the grasp landed in the
-hole or ~3 cm short. The next step is a simpler grasp (below).
+hole or ~3 cm short. The simpler centred grasp is now implemented (below),
+tested on hardware: it reached closing but missed, reopened and backed out.
 
-## Next step: centred close for short objects
+## Implemented: centred close; real-arm attempt missed
 
-The planner puts the tool off-centre so the fixed jaw lands ~8 mm beside the
-object, presses that jaw on, then closes. It needs the width and position
-right to a few mm; the cameras are still 1-3 cm off. Agreed plan (not built):
+Previously the planner always put the tool off-centre so the fixed jaw landed
+~8 mm beside the object, pressed that jaw on, then closed. That needs width and position
+right to a few mm; the cameras are still 1-3 cm off. The planner now chooses:
 
 - Short objects (height < ~1.5x width: rolls, blocks, boxes): centre the
   gripper on the object, open to clear it with margin (~70 mm gap for the
@@ -26,9 +27,27 @@ right to a few mm; the cameras are still 1-3 cm off. Agreed plan (not built):
   The moving jaw pushes the object onto the fixed jaw: fine for short things.
 - Tall narrow objects (bottles, the extrusion): keep offset-and-press (a push
   can tip them).
-- Choose automatically from the measured height and width in
-  `point_and_pick/skills/grasp.py` / `grasp_pose.py:plan_grasp`. Keep
-  `rim_wall_mm` only as an override for wide hollow things.
+- Choice is automatic from full measured height and width in
+  `point_and_pick/skills/grasp.py` / `grasp_pose.py:plan_grasp`. Unknown heights
+  keep offset-and-press; `rim_wall_mm` overrides the choice for wide hollow things.
+  The centred gap is about 68 mm for the 48 mm roll. Its midpoint is centred,
+  accounting for the tool point near the fixed jaw. Close-up correction keeps
+  the original outer width so a ring's hole cannot shrink it to one wall.
+
+Hardware-free tests cover jaw clearance, strategy choice, closing without a
+press, width/height preservation and camera-resolution changes; see README
+for the command. The first attempt stopped at hover on a 385 px mismatch:
+the wrist stream had switched from calibrated 1280x720 to 960x540. Wrist
+frames and the tracker now rescale consistently. A fresh attempt passed hover,
+refined +4 mm sideways / +16 mm forward, reached closing without a press, but
+closed empty (opening 0.006); it reopened and backed out. No lift occurred.
+
+User instruction: after Luna first finds the item in the wrist view, never
+prompt the phone to find it again, including on retries or lost tracking.
+`ArmContext.phone_search_locked` now enforces this for the session; look_at
+and pick dry runs no longer request phone triangulation. The user then
+disconnected the phone; the live dashboard is now wrist-only, offering locate,
+PD centring and top-pick tools. The known 3 cm positioning error remains unresolved.
 
 Then: the 3 cm forward shortfall (both cameras read objects short along the
 arm's heading; measure it against the ChArUco board's known squares), and the
@@ -47,11 +66,21 @@ POINT_AND_PICK_JAWS_FLIPPED=1 PYTHONPATH=. uv run --project ../../python --no-sy
     python runs/tools/real_pick.py top "red tape roll on the checkerboard paper" --run
 # live phone | wrist window:
 PYTHONPATH=. uv run --project ../../python --no-sync python runs/tools/view.py
+# dashboard: direct USB wrist only, tracking box, agent log below:
+POINT_AND_PICK_JAWS_FLIPPED=1 PYTHONPATH=. uv run --project ../../python --no-sync \
+    python runs/tools/live_arm.py
 ```
 
 `runs/` is git-ignored: `runs/tools/real_pick.py` (writes the full result to
 `runs/tools/last_pick.json` and camera images beside it) and
-`runs/tools/view.py` are local helpers. Stop: `cargo run -p hebbian-rua-cli -- stop`.
+`runs/tools/view.py` are local helpers. The newer `runs/tools/live_arm.py` opens
+a wrist-only dashboard with a scrollable agent log below the USB feed, a request
+field and a Stop button (also Esc). It uses the existing skill router and
+`gpt-6-luna` agent; local records are `live_agent.log`, `live_state.json` and
+`live_wrist.jpg` beside the script. The user disconnected the scene camera;
+the dashboard no longer reads or requires it. Closing stops
+motion but leaves torque on to support the arm.
+Stop: `cargo run -p hebbian-rua-cli -- stop`.
 
 ## Things that will bite you
 
@@ -82,6 +111,14 @@ PYTHONPATH=. uv run --project ../../python --no-sync python runs/tools/view.py
 - **The station's gripper latches** after a stall ("holding an object or
   blocked"), ignoring goals on the same side; `station.arm(name).stop()`
   resets it (the skill does this).
+- **Firmer squeeze requested:** the user means more force after contact.
+  Close already targets opening 0.0; do not push past the calibrated endpoint.
+  Automatic arm discovery now reads optional `arms/<serial>/gripper.toml`
+  (`force_fraction = 0.12` for this arm, up from the default 0.10). This caps
+  closing and holding torque at 12% of rated torque. It takes effect after
+  a station restart; normal shutdown returns to rest then releases torque,
+  so coordinate arm support with the user before restarting. No arm trial
+  is needed to configure it.
 - **Powered poses for calibration:** the user can't hold the arm steady by
   hand. The pose generator used (station `preview_poses` with
   `ApproachDirection` + `jaw_yaw`, approximate solutions accepted, tool >= 13 cm
@@ -89,6 +126,32 @@ PYTHONPATH=. uv run --project ../../python --no-sync python runs/tools/view.py
   this description if needed (a 5-joint arm can't take arbitrary orientations).
 - **Phone resolution switches** (960x540 / 640x360 / 1280x720); frames are
   rescaled to the lens size (`camera_intrinsics.fit_to_size`).
+- **Direct USB wrist capture:** the media companion now serves configured USB
+  snapshots straight from capture even if a room is enabled, never its room
+  echo. Measured 28.8-29.4 unique frames/s at 1280x720 and 54-56 ms median age;
+  old room path was 14.6 frames/s, 640x360, 240 ms. The wrist-only dashboard
+  refreshes at up to 25 fps and shows actual received FPS/frame age.
+- **Preliminary camera PD/watch stage REMOVED:** the user explicitly rejected
+  the camera-centring/watch-pose wrapper. The active pick path no longer imports
+  or calls `WristCentring`; `prepare_pick_target` was removed. `locate` is read
+  only. Flow: detected box -> chosen pick -> normal grasp hover/approach,
+  alignment, close and lift. Do not re-enable camera centring or its watch-pose
+  fallback. The unused controller source remains for reference only.
+  The appearance tracker and displayed box keep the user's 0.4 cutoff.
+  The user requested no repeated arm trials; leave physical testing to them.
+- **Stop on the first action error:** the router now skips later actions in
+  the same batch after an error (stop remains available), and the agent ends
+  the request without retrying. This is enforced in code, not just the prompt.
+- **One agent call per pick:** top/side tools now hide dry-run/plan-id fields
+  from the model and locally preview then execute with exactly the same grip
+  settings. Explicit Python dry-run helpers still work. This prevents the model
+  from changing `fixed_jaw` between planning and execution. Both pick tools are
+  offered in the wrist dashboard. State text is supplied with each request;
+  `observe` and `preview_pose` are no longer agent tools in the arm runners.
+  The router logs a pick invocation before its internal PD/grasp messages and
+  logs its result afterwards, avoiding a misleading apparent extra PD stage.
+  No extra arm trial
+  was run for this routing change; leave execution to the user.
 - Vision-model (gpt-6-luna) calls per pick went 17 -> ~9 -> 4-8: the dry run
   reuses a fresh `look_at` sighting, the scene camera takes one call, and a
   wrist tracker (`point_and_pick/wrist_tracker.py`, confidence >= 0.6) answers

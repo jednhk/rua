@@ -24,11 +24,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from hebbian_rua import StationClient
+from point_and_pick.camera_intrinsics import fit_to_size
 from point_and_pick.object_tracker import DEFAULT_MODEL, BoxTracker, TrackState
 from point_and_pick.station_frames import decode_jpeg
 
-MIN_CONFIDENCE = 0.6
-FRAME_EVERY_S = 0.08
+MIN_CONFIDENCE = 0.4
+FRAME_EVERY_S = 0.02
 Box = tuple[int, int, int, int]
 
 
@@ -38,6 +39,13 @@ class TrackerStats:
     """Steps answered by the tracker (vision-model calls saved)."""
     fallbacks: int = 0
     """Steps where the tracker wasn't confident and the vision model was asked."""
+
+
+@dataclass(frozen=True)
+class TrackedSample:
+    state: TrackState
+    captured_unix_s: float
+    sequence: int
 
 
 class WristTracker:
@@ -51,6 +59,9 @@ class WristTracker:
         self.stats = TrackerStats()
         self.failure: BaseException | None = None
         """Set if the background loop stopped on an error (callers check it)."""
+        self._image_size: tuple[int, int] | None = None
+        self.sample: TrackedSample | None = None
+        self._sequence = 0
 
     def start(self, image: NDArray[np.uint8], box: Box, label: str) -> None:
         """Follow `label`, boxed by the vision model at `box` in `image`."""
@@ -60,12 +71,16 @@ class WristTracker:
             self.stop()
             return
         self.label = label
+        self._image_size = (image.shape[1], image.shape[0])
         self.last = None
+        self.sample = None
 
     def stop(self) -> None:
         self._tracker.stop()
         self.label = None
         self.last = None
+        self._image_size = None
+        self.sample = None
 
     async def box_in(self, image: NDArray[np.uint8], label: str) -> Box | None:
         """The tracked box in `image` (a still frame), if it is `label` and the
@@ -73,6 +88,8 @@ class WristTracker:
         if self.label != label or not self._tracker.tracking or self.failure:
             return None
         async with self._lock:
+            if self._image_size is not None:
+                image = fit_to_size(image, *self._image_size)
             state = self._tracker.update(image)
         self.last = state
         if state.lost:
@@ -92,7 +109,18 @@ class WristTracker:
                     image = decode_jpeg(snapshot.jpeg)
                     async with self._lock:
                         if self._tracker.tracking:
+                            if self._image_size is not None:
+                                image = fit_to_size(image, *self._image_size)
                             self.last = self._tracker.update(image)
+                            self._sequence += 1
+                            captured = (
+                                snapshot.captured_at_unix_ns / 1e9
+                                if snapshot.captured_at_unix_ns is not None
+                                else snapshot.retrieved_between_unix_seconds[0]
+                            )
+                            self.sample = TrackedSample(
+                                self.last, captured, self._sequence
+                            )
                     if self.last is not None and self.last.lost:
                         self.stop()
                 await asyncio.sleep(FRAME_EVERY_S)

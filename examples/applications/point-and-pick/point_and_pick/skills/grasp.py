@@ -2,10 +2,10 @@
 
 The agent chooses which (or declines) from what the object is and what is
 around it: top for low or small things the fingers can close on from above,
-side for tall things (bottles, cans, cups), standing upright. Both run in two
-calls like every moving skill: a dry run (nothing moves; it locates the object
-with its width and height, and checks the hover pose and a grasp are
-reachable), then the real run quoting that plan's id.
+side for tall things (bottles, cans, cups), standing upright. Both run in
+one agent call: acquisition returns the detected wrist box, then local code
+plans and executes the grasp approach with immutable
+settings. Explicit dry-run calls remain available to Python SOP helpers.
 
 The real run:
   1. hover above the object and check it is where the plan expected;
@@ -24,11 +24,13 @@ halts. After a miss it opens and backs out to the pre-grasp pose.
 
 import json
 import time
-from typing import Literal
+from collections.abc import Mapping
+from typing import Literal, cast
 
 import numpy as np
 from pydantic import Field
 
+from hebbian_rua import RobotToolSpec
 from hebbian_rua.client.station_types import CommandResult, ResultOutcome
 from point_and_pick.grasp_pose import (
     GraspKind,
@@ -111,10 +113,10 @@ class GraspInput(SkillInput):
         ge=1,
         le=30,
         description=(
-            "For a ring or anything hollow (a tape roll, a cup, a bowl): grip its "
-            "wall, this thick (mm), at the fixed jaw's edge, one jaw outside and "
-            "one in the hole, instead of across the middle, where the jaws fall "
-            "into the hole. Leave unset for solid objects."
+            "Optional override for wide hollow objects: grip a wall this thick "
+            "(mm), one jaw outside and one in the hole, using offset-and-press. "
+            "Leave unset for automatic centred closing on short objects, "
+            "including small tape rolls."
         ),
     )
     dry_run: bool = True
@@ -134,7 +136,7 @@ class TopInput(GraspInput):
 
 
 class SideInput(GraspInput):
-    grip_height_mm: int = Field(  # type: ignore[assignment]
+    grip_height_mm: int = Field(  # ty: ignore[incompatible-mutable-override]
         ge=15,
         le=250,
         description=(
@@ -152,6 +154,36 @@ class _GraspSkill(Skill[GraspInput]):
     def __init__(self, ctx: ArmContext) -> None:
         self._ctx = ctx
 
+    @property
+    def spec(self) -> RobotToolSpec:
+        schema = self.input_model.model_json_schema()
+        for name in ("dry_run", "plan_id"):
+            schema["properties"].pop(name, None)
+        schema["required"] = [
+            name
+            for name in schema.get("required", [])
+            if name not in ("dry_run", "plan_id")
+        ]
+        return RobotToolSpec(self.name, self.description, schema)
+
+    async def call(self, arguments: object) -> SkillResult:
+        if (
+            not isinstance(arguments, Mapping)
+            or "dry_run" in arguments
+            or "plan_id" in arguments
+        ):
+            return await super().call(arguments)
+        request = dict(arguments)
+        preview = await super().call({**request, "dry_run": True})
+        if preview.is_error or preview.halt or preview.interrupted:
+            return preview
+        plan_id = preview.data.get("plan_id")
+        if not isinstance(plan_id, str):
+            return SkillResult.error("grasp preview returned no executable plan")
+        if self._ctx.motion_log is not None:
+            self._ctx.motion_log("Pick: executing the local grasp plan")
+        return await super().call({**request, "dry_run": False, "plan_id": plan_id})
+
     async def run(self, args: GraspInput) -> SkillResult:
         ctx = self._ctx
         joints = await ctx.joints()
@@ -167,11 +199,10 @@ class _GraspSkill(Skill[GraspInput]):
 
         found = _recent_sighting(ctx, args.target, joints)
         if found is None:
-            found = await locate(ctx, args.target, triangulate=True)
+            found = await locate(ctx, args.target)
         if isinstance(found, str):
-            return SkillResult.error(
-                found, hint="if it may be out of the wrist view, try overview_n_turn"
-            )
+            return SkillResult.error(found, in_wrist_view=False)
+        joints = await ctx.joints()
         if found.best_point_m is None or (
             found.cut_off and found.scene_point_m is None
         ):
@@ -209,6 +240,7 @@ class _GraspSkill(Skill[GraspInput]):
             half_width,
             args.fixed_jaw,
             _rim_wall(args),
+            object_height_m=found.best_height_m,
         )
         if isinstance(grasp, str):
             other = "track_n_pick_side" if self.kind == "top" else "track_n_pick_top"
@@ -217,7 +249,7 @@ class _GraspSkill(Skill[GraspInput]):
                 located=found.summary(),
                 hint=f"try {other} if it suits the object, or decline",
             )
-        steps = [
+        steps: list[dict[str, object]] = [
             {
                 "step": 0,
                 "action": "hover above it and look; refine its position",
@@ -240,6 +272,7 @@ class _GraspSkill(Skill[GraspInput]):
                     "label": found.label,
                     "grip": grip.tolist(),
                     "half_width": half_width,
+                    "object_height_m": found.best_height_m,
                 },
             )
         )
@@ -250,7 +283,7 @@ class _GraspSkill(Skill[GraspInput]):
                 "grasp": grasp.description,
                 "grip_height_mm": round(grip_z * 1000),
                 "steps": steps,
-                "note": "nothing moved; run again with dry_run=false and this "
+                "note": "acquisition is complete; no grasp moves ran. Run again with dry_run=false and this "
                 "plan_id. Positions are refined by up to "
                 f"{REFINE_LIMIT_M * 1000:.0f} mm from closer views.",
             },
@@ -279,7 +312,7 @@ class _GraspSkill(Skill[GraspInput]):
         if isinstance(plan, str):
             return SkillResult.error(plan)
         label = str(plan.payload["label"])
-        half_width = float(plan.payload["half_width"])  # type: ignore[arg-type]
+        half_width = cast(float, plan.payload["half_width"])
         failed = await ctx.clear_of_table()
         if failed is not None:
             return _stage(failed, "planned")
@@ -310,7 +343,7 @@ class _GraspSkill(Skill[GraspInput]):
         if failed is not None:
             return failed
 
-        # 6. Press the fixed jaw against it, then close: it must stop on it.
+        # 6. Press only for an offset grasp, then close until stopped on it.
         before_lift = await self._press_and_close(label, grasp)
         if isinstance(before_lift, SkillResult):
             return before_lift
@@ -349,7 +382,8 @@ class _GraspSkill(Skill[GraspInput]):
         ctx = self._ctx
         label = str(payload["label"])
         planned = np.array(payload["grip"], dtype=float)  # type: ignore[arg-type]
-        failed = await ctx.travel(payload["hover_joints"])  # type: ignore[arg-type]
+        object_height = cast(float | None, payload["object_height_m"])
+        failed = await ctx.travel(cast(list[float], payload["hover_joints"]))
         if failed is not None:
             return _stage(failed, "planned")
         # No scene camera here: the hovering arm hides the object from it (it
@@ -361,11 +395,13 @@ class _GraspSkill(Skill[GraspInput]):
                 stage_reached="hover",
                 hint="make a new dry run from here",
             )
-        mismatch = _view_mismatch(found, payload["expected_pixel"])  # type: ignore[arg-type]
+        mismatch = _view_mismatch(found, cast(list[float], payload["expected_pixel"]))
         if mismatch is not None:
             return mismatch
         grip = planned
         if not found.cut_off:
+            if found.best_height_m is not None:
+                object_height = found.best_height_m
             # The closer view also gives a better height, unless the agent chose.
             height = planned[2]
             if args.grip_height_mm is None and found.best_height_m is not None:
@@ -390,6 +426,7 @@ class _GraspSkill(Skill[GraspInput]):
             half_width,
             args.fixed_jaw,
             _rim_wall(args),
+            object_height_m=object_height,
         )
         if isinstance(grasp, str):
             return SkillResult.error(grasp, stage_reached="hover_verified")
@@ -425,13 +462,14 @@ class _GraspSkill(Skill[GraspInput]):
     async def _press_and_close(
         self, label: str, grasp: GraspPlan
     ) -> Located | str | SkillResult:
-        """Press the fixed jaw on, close; the gripper must stop on something.
+        """Press if planned, then close; the gripper must stop on something.
         Returns the object as seen just before closing (for the lift check)."""
         ctx = self._ctx
-        pressed = await ctx.move(grasp.press)
-        if pressed is not None and pressed.halt:
-            return _stage(pressed, "approach")
-        # Stopping short here is expected: the jaw met the object.
+        if grasp.press is not None:
+            pressed = await ctx.move(grasp.press)
+            if pressed is not None and pressed.halt:
+                return _stage(pressed, "approach")
+            # Stopping short here is expected: the jaw met the object.
         before_lift = await locate(ctx, Target(label=label))
         closed = await ctx.lease.arm(ctx.arm).set_gripper(CLOSED)
         if closed.outcome in HALT_OUTCOMES:
@@ -475,13 +513,15 @@ class _GraspSkill(Skill[GraspInput]):
         # Only ever narrower: boxes at this range often take in a finger or a
         # shadow (a 40 mm block read 70-80 mm), and a wider plan opens the jaw
         # wider and shifts the grip, which twice drove a jaw into the object.
-        # A rim grasp keeps the outer size from the earlier views: the width
+        # Centred and rim grasps keep the outer size from earlier views: the width
         # here is read on one image row, which on a ring crosses the hole and
         # measures a single wall (a 46 mm tape roll read 15 mm, its rim offset
         # collapsed and the jaws fell into the hole).
         new_half_width = (
             half_width
-            if width is None or args.rim_wall_mm is not None
+            if width is None
+            or grasp.strategy == "centred"
+            or args.rim_wall_mm is not None
             else float(np.clip(width / 2, MIN_HALF_WIDTH_M, half_width))
         )
         if (
@@ -510,11 +550,16 @@ class _GraspSkill(Skill[GraspInput]):
             new_half_width,
             args.fixed_jaw,
             _rim_wall(args),
+            object_height_m=grasp.object_height_m,
         )
         if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
             return SkillResult.error(
                 "can't reach the corrected grasp", stage_reached="pre_grasp"
             )
+        if regrasp.opening != grasp.opening:
+            failed = await _gripper(ctx, regrasp.opening)
+            if failed is not None:
+                return _stage(failed, "pre_grasp")
         failed = await ctx.move(regrasp.path[0])
         if failed is not None:
             return _stage(failed, "pre_grasp")
@@ -572,6 +617,8 @@ class _GraspSkill(Skill[GraspInput]):
 
     def _note(self, text: str) -> None:
         self._trace.append(text)
+        if self._ctx.motion_log is not None:
+            self._ctx.motion_log(f"Pick: {text}")
 
     async def _check_held(
         self, label: str, before_lift: Located | str
@@ -666,9 +713,9 @@ class TrackNPickTop(_GraspSkill):
     description = (
         "Pick up an object from above: hover, open, come down onto it, close, "
         "lift and check. For low or small objects the fingers can close on from "
-        "above (blocks, balls, a mouse, things lying down). Dry run first "
-        "(dry_run=true: nothing moves; returns the plan, the object's estimated "
-        "width and height, and a plan_id), then dry_run=false with that plan_id."
+        "above (blocks, balls, a mouse, things lying down). One call finds or "
+        "reuses the wrist box, plans the grasp approach, then "
+        "executes that saved plan with these exact settings. Stop on failure."
     )
     input_model = TopInput
 
@@ -680,9 +727,9 @@ class TrackNPickSide(_GraspSkill):
         "Pick up an upright object from the side: go down to grip_height_mm, "
         "open, move in with the fingers level, close, lift and check. For tall "
         "objects (bottles, cans, cups). Needs a clear path from the robot's side "
-        "of the object. Dry run first (dry_run=true: nothing moves; returns the "
-        "plan, the object's estimated width and height, and a plan_id), then "
-        "dry_run=false with that plan_id."
+        "of the object. One call finds or reuses the wrist box, plans the "
+        "grasp approach, then executes that saved plan with these "
+        "exact settings. Stop on failure."
     )
     input_model = SideInput
 
@@ -881,17 +928,14 @@ def _recent_sighting(
     ctx: ArmContext, target: Target, joints: list[float]
 ) -> Located | None:
     """The last `locate` result if it is of this target, under REUSE_SIGHTING_S
-    old, triangulated with the scene camera, and taken from where the arm still
-    is: then a dry run right after look_at doesn't box it in both cameras again
-    (three vision calls for the answer it already has)."""
+    old and taken from where the arm still is: a dry run after look_at reuses
+    the wrist sighting without another item search."""
     if ctx.last_located is None or target.label is None:
         return None
     when, found = ctx.last_located
     if time.time() - when > REUSE_SIGHTING_S or not _same_thing(
         found.label, target.label
     ):
-        return None
-    if found.triangulated_m is None and found.scene_point_m is None:
         return None
     moved = max(abs(a - b) for a, b in zip(joints, found.frame.joints_rad, strict=True))
     return found if moved <= REUSE_JOINT_TOLERANCE_RAD else None

@@ -80,6 +80,21 @@ A tracking trip reports the affected joint, tracking error and allowance,
 and commanded and measured joint speeds when available. Individual Feetech IK
 moves also report their planned peak and the last adaptive speed request.
 
+To tune the gripper's closing and holding torque independently, create
+`arms/<serial>/gripper.toml` beside `setup.toml`:
+
+```toml
+force_fraction = 0.12
+```
+
+This sets the jaw motor's torque cap to 12% of rated torque; the bundled default
+is 10%. The value must be finite and in `(0, 1]`. Omitting the file or value
+inherits the model default. Calibrated jaw endpoints stay in `setup.toml`.
+Inspect the resolved config with `config --profile auto --arm arm` and restart
+the station to apply it. Normal station shutdown returns the arm to rest and
+releases torque; support the arm before restarting. The setting applies to
+the motor's closing and holding force, rather than an AI-planned jaw opening.
+
 An unregistered USB adapter needs its own setup and calibration entry. When
 replacing or swapping an adapter, verify which arm it connects to before
 reusing calibration.

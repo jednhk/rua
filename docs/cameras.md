@@ -3,6 +3,8 @@
 Set up cameras with LiveKit to watch live video, add a phone camera, or use
 frames from the room in the CLI and SDK examples. The station publishes
 configured USB cameras to its LiveKit room and serves JPEG snapshots by name.
+Snapshots of configured USB cameras come directly from local capture, including
+when a phone is connected. Remote camera snapshots still come from the room.
 
 ## Connect a USB camera
 
@@ -150,10 +152,11 @@ Use the [hosted room viewer](#watch-a-usb-camera) for live playback.
 
 ## When LiveKit Cloud is unavailable
 
-Use LiveKit Cloud for normal operation. If the station cannot reach it, the
-viewer loses live video and agents lose USB and phone camera snapshots, because
-both are read from the LiveKit room. A lease that requires a camera stops the
-arms within a few seconds and refuses motion until frames return. The options
+Use LiveKit Cloud for remote video and phone cameras. If the station cannot
+reach it, room video and phone snapshots become unavailable. Configured USB
+camera snapshots continue through local capture. A lease requiring an unavailable
+camera stops the arms and refuses motion until frames return. A USB camera's
+room echo never substitutes for missing or stale local capture. The options
 below apply to the station from this checkout.
 
 | | Local LiveKit server | Local camera fallback |

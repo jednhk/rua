@@ -16,8 +16,8 @@ scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 | Part | Status | Script |
 | --- | --- | --- |
 | One command: station (real arm or simulator), scene + wrist views, agent prompt | Works in the simulator; the real-arm path is untested | `./run.sh` |
-| Wrist-camera calibration (lens and mount on the gripper) | Works; the mount fit is rough (about 16 mm) | `calibrate_wrist_camera.py` |
-| Scene-camera calibration (a phone over LiveKit or a webcam, placed in the robot frame) | Built; checked on synthetic views (4 mm, 0.4 deg); not yet run on real cameras | `calibrate_scene_camera.py` |
+| Wrist-camera calibration (lens and mount on the gripper) | Calibrated on the real arm; lens fit 0.34 px, board agreement 10.8 mm | `calibrate_wrist_camera.py` |
+| Scene-camera calibration (a phone over LiveKit or a webcam, placed in the robot frame) | Phone `phone_scene` calibrated on the real arm; placement spread 16 mm / 2.8 deg | `calibrate_scene_camera.py` |
 | Camera follows your hand, with Kalman prediction | Works on the arm | `track_hand.py` |
 | Pointing gesture and 3D pointing line | Works | `point_to_table.py` |
 | Point along a line; the arm looks along it, the model boxes the first object | Built; not yet run end to end on the arm | `find_target.py` |
@@ -26,13 +26,14 @@ scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 | Box tracking (OpenCV ViT) | On hold; `--track` | `laptop_pointing.py` |
 | Agent with skills (`context_get`, gesture events) on the laptop | Works; tested live with `gpt-6-luna` | `agent_laptop.py` |
 | Agent on the arm: `context_get` (scene camera), `locate`, `overview_n_turn` | Works in the simulator; untested on the arm | `agent_arm.py` |
-| Top pick (`track_n_pick_top`) | Lifted a block in the simulator, guided by the wrist camera; objects turned on the table not handled yet | `agent_arm.py` |
+| Top pick (`track_n_pick_top`) | Lifted an extrusion 6 cm on the real arm. Centred closing reached the tape roll but closed empty, reopened and backed out; a successful roll pick is still pending | `agent_arm.py` |
 | Side pick (`track_n_pick_side`) | In the simulator it now goes in clean, closes and lifts a bottle (2 of the last 4 runs; 1 failed from a 25 mm position error, reported as a slip), but the bottle drops within about 2 s of the lift; not working yet | `agent_arm.py` |
 | Placing | Not built yet | |
 
-Next steps: the side pick, turned objects, scene camera calibrated to the
-robot (triangulation with the wrist camera), then giving and taking objects
-from a hand.
+Next: verify centred closing on short objects, then measure the roughly 3 cm
+forward positioning error against the ChArUco board and investigate pan zero.
+Side picks, turned objects and physical hand-overs remain unfinished. See
+[HANDOFF.md](HANDOFF.md) for the real-arm setup and measurements.
 
 ## Quick start
 
@@ -203,10 +204,12 @@ as a glitch unless three in a row agree, and predicted speed is capped at
 1.5 m/s. In simulation, prediction cut aiming error 3–5× for a moving hand and
 added about 3 mm of jitter for a still one. `--predict-ms 0` turns it off.
 
-For low camera lag, run a release build of the station with local cameras. On
-one setup this cut frame age from about 660 ms to 26 ms and raised the frame
-rate from 4 to 20 fps. A dev build decodes MJPEG unoptimized, and LiveKit adds a
-cloud round trip to every snapshot:
+For low camera lag, use a release-build media companion. Configured USB camera
+snapshots come straight from local capture even with a phone connected.
+On this arm, direct capture measured 29.4 unique frames/s at 1280x720, with
+median frame age 54 ms. The previous room path delivered 14.6 frames/s at
+640x360 and 240 ms median age. The local-only command below also disables
+phone cameras:
 
 ```sh
 CC=clang-21 CXX=clang++-21 cargo build --release --locked -p hebbian-rua-server -p livekit-cameras
@@ -464,27 +467,73 @@ send the agent events instead of the agent polling.
 | --- | --- | --- | --- |
 | `context_get` | tool, read only | `fresh` (new listing first, 10-15 s) | items (number, label, side, bearing, age, on screen), activity, likely next, relations, recent events |
 | `gesture_detected` | event to the agent | (sent by the camera loop) | `pointing` with the item pointed at, or `hand_held_out` with a hand close-up; both carry the scene context |
-| `locate` | tool, looks | `target` | in view, box (0-1000), table point in mm, wrist image |
-| `look_at` | tool, moves | `target` (item or label from the scene camera) | turns pan and wrist flex at it, or moves to a look pose; boxes it in both cameras; triangulated centre in mm |
+| `locate` | tool, read only | `target` | detects the wrist box and returns its table point and image; no PD or motion |
+| `look_at` | tool, moves | `target` (item or label from the scene camera) | uses the phone for initial acquisition, aims the wrist, then locks further phone item searches |
 | `overview_n_turn` | tool, moves | `direction_deg` (robot frame, + = robot's right), `target`, steps | found, turn, wrist image |
 | `track_n_pick_top` | tool, moves | `target`, `grip_height_mm` (optional), `fixed_jaw` | stage reached, grip, gripper opening, held on camera, stage trace |
 | `track_n_pick_side` | tool, moves | `target`, `grip_height_mm`, `fixed_jaw` | as above |
 
 The agent chooses top (low, small things) or side (tall upright things), the
 grip height and the side for the fixed jaw (which doesn't open), or declines.
-A pick hovers and checks, opens only as wide as needed, comes in along the
-approach with the object against the fixed jaw, presses, closes, lifts 6 cm,
-then checks it is held twice: the gripper closes again (empty, it closes
-fully) and on camera the object kept its size. `track_n_pick` (hover only)
-remains for the SOP's hover step.
+Once the item is found in the wrist view, all later searches, dry runs and
+refinement use that camera. Phone item-search prompts stay disabled for the
+session, even after a miss or lost tracking; the phone can remain a live
+preview. A fresh, unchanged wrist sighting can seed the pick dry run directly.
+
+The flow is box detection directly into the chosen top/side pick skill's
+normal grasp approach. The preliminary camera-PD centring and raised-watch-pose
+wrapper is disconnected. Detection and `locate` are read only. There is no
+separate tracking or pose-check tool. Normal grasp hover verification and
+pre-grasp alignment remain part of the grasp, along with station motion
+protections. A separate locate call is only needed for an explicit find-only
+request. The saved grasp settings
+are reused unchanged for execution. Python SOP helpers can still request an
+explicit dry run and execute its plan separately.
+
+A pick hovers and checks, then chooses how to close from the full measured
+height and width. Short objects (height < 1.5 times width) use a centred open
+jaw gap, with clearance on both sides (about 68 mm for a 48 mm tape roll).
+The tool point accounts for the midpoint of that gap: the tool itself is near
+the fixed jaw. The gripper comes in, skips the press and closes until stalled,
+letting the moving jaw push the object onto the fixed jaw. Close-up checks
+retain the earlier outer width so a view through a ring's hole cannot shrink
+the opening to one wall's width.
+
+The close target is already fully shut (`opening = 0`); a firmer squeeze
+requires more motor torque. For a registered arm, set `force_fraction` in
+its local `gripper.toml`, as described in the
+[arm tuning guide](../../../docs/so101-manual-control.md#tune-motion-for-one-registered-arm).
+The local setting for arm 5B7B008348 is 0.12 (12% of rated torque, up from 10%);
+it applies after a station restart and covers closing and holding after contact.
+
+Tall objects and objects without a measured height keep offset-and-press:
+approach beside the fixed jaw, press that jaw against the object, then close.
+`rim_wall_mm` explicitly overrides either choice to grip one wall of a wide
+hollow object. Both strategies lift 6 cm and check the hold twice: close again
+(empty, the gripper closes fully) and check that the object kept its size on
+camera. `track_n_pick` (hover only) remains for the SOP's hover step.
+
+On arm 5B7B008348, run picks with `POINT_AND_PICK_JAWS_FLIPPED=1` and preserve
+the calibrated roll; see the handoff for why. Centred closing has automated
+geometry and execution coverage. A real-arm attempt reached closing but missed;
+the gripper reopened and backed out. The wrist stream also switched resolution
+during testing; frames and tracking now stay in the calibrated pixel grid.
+
+Run the hardware-free grasp checks from the repository root:
+
+```sh
+PYTHONPATH=examples/applications/point-and-pick uv run --project examples/python --no-sync \
+  python -m unittest discover -s examples/applications/point-and-pick/tests -v
+```
 
 A target is one of `{"item": 3}`, `{"label": "black bottle"}` or
 `{"box": [ymin, xmin, ymax, xmax], "camera": "wrist"}`. Scene-camera boxes are
 refused until that camera is calibrated to the robot.
 
 Safety, in code rather than in the prompt:
-- Moving skills run twice: a dry run (nothing moves; a plan table and a
-  `plan_id`), then the real run quoting that plan. A plan is single-use, must
+- Detection is read only. There is no preliminary camera-centring stage.
+  Pick skills plan and execute locally in one agent call; turn skills and
+  explicit Python dry runs expose their plan separately. A plan is single-use, must
   be under 60 s old, for the same skill and target, with the arm unmoved.
 - Moves to hover and look poses roll the wrist first, on their own, when the
   roll changes by more than 30 degrees and the tool is high (a combined move
@@ -492,8 +541,8 @@ Safety, in code rather than in the prompt:
   from the URDF.
 - Every move is capped at 0.5 rad/s and checked. Tripped, faulted or
   interrupted halts: the remaining calls are skipped and the agent stops.
-- Only RUA's `observe`, `preview_pose` and `stop` are offered next to the
-  skills, so every motion goes through a skill.
+- The arm runners offer only RUA's `stop` next to the skills. Robot state is
+  supplied locally; joint solving and motion guards remain internal.
 - Give and take are decisions only; nothing moves toward a person.
 
 Run it:

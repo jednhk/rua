@@ -1,6 +1,7 @@
 """The arm skills: `locate`, `overview_n_turn` and `track_n_pick`.
 
-`locate` only looks. The other two move, in two calls: a dry run (nothing
+`locate` identifies an object and returns its box without moving the arm.
+The other two move in two calls: a dry run (nothing
 moves; returns a plan table and a `plan_id`), then the real run quoting that
 plan (see `arm.PlanStore`). Every move is capped at 0.5 rad/s and checked
 before the next step; a trip, fault or interruption halts.
@@ -42,9 +43,9 @@ class LocateInput(SkillInput):
 class LocateSkill(Skill[LocateInput]):
     name = "locate"
     description = (
-        "Look for a target in a fresh wrist-camera frame. Returns whether it is in "
-        "view, its box (0-1000) and where it meets the table in mm, robot frame, "
-        "with the wrist image. Nothing moves."
+        "Identify a target in the wrist image and return its box, table position "
+        "and wrist image. Read only: no PD or arm motion. For a pickup, call the "
+        "chosen pick skill directly; it owns its internal PD and grasp."
     )
     input_model = LocateInput
 
@@ -54,11 +55,7 @@ class LocateSkill(Skill[LocateInput]):
     async def run(self, args: LocateInput) -> SkillResult:
         found = await locate(self._ctx, args.target)
         if isinstance(found, str):
-            return SkillResult.error(
-                found,
-                in_wrist_view=False,
-                hint="if it may be out of view, try overview_n_turn",
-            )
+            return SkillResult.error(found, in_wrist_view=False)
         return SkillResult(
             {"in_wrist_view": True, **found.summary()},
             cameras={"wrist": found.frame.jpeg},

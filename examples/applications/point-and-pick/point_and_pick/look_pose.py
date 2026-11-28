@@ -60,6 +60,8 @@ async def plan_look_pose(
     kinematics: ArmKinematics,
     calibration: WristCameraCalibration,
     target_m: np.ndarray,
+    *,
+    joint_margin_rad: float | None = None,
 ) -> LookPlan | None:
     """The best pose that sees `target_m`, or None if none is reachable."""
     candidates, details = [], {}
@@ -103,6 +105,11 @@ async def plan_look_pose(
         if not isinstance(outcome, ProjectedPoseOutcome):
             continue
         joints = list(outcome.pose.joints)
+        if joint_margin_rad is not None and (
+            np.any(np.array(joints) < kinematics.lower + joint_margin_rad)
+            or np.any(np.array(joints) > kinematics.upper - joint_margin_rad)
+        ):
+            continue
         pixel = target_pixel(kinematics, calibration, joints, target_m)
         if pixel is None:
             continue

@@ -129,8 +129,17 @@ impl Snapshots {
     }
 
     fn latest(&self, name: &str) -> Option<CameraFrame> {
-        self.frames
-            .tracks()
+        let tracks = self.frames.tracks();
+        let local = format!("local:{name}");
+        // ROBOT-SAFETY: A native camera's capture is authoritative. Never substitute
+        // its delayed room echo when USB capture is missing or stale.
+        if tracks.iter().any(|track| track.track_sid == local) {
+            return match self.frames.latest(&local) {
+                LatestFrame::Available(frame) => Some(frame),
+                _ => None,
+            };
+        }
+        tracks
             .into_iter()
             .filter(|track| track.participant == name)
             .filter_map(|track| match self.frames.latest(&track.track_sid) {
@@ -149,11 +158,10 @@ impl Snapshots {
             .collect();
         for track in self.frames.tracks() {
             if cameras::validate_camera_name(&track.participant).is_ok() {
-                let fresh = matches!(
-                    self.frames.latest(&track.track_sid),
-                    LatestFrame::Available(frame) if frame_is_fresh(frame.received_at, now)
-                );
-                *cameras.entry(track.participant).or_default() |= fresh;
+                let fresh = self
+                    .latest(&track.participant)
+                    .is_some_and(|frame| frame_is_fresh(frame.received_at, now));
+                cameras.insert(track.participant, fresh);
             }
         }
         cameras
@@ -337,6 +345,11 @@ mod tests {
             serde_json::json!([{"name":"wrist","available":true}])
         );
         snapshots.frames.insert("local:wrist", frame(*b"later"));
+        snapshots.frames.register(TrackIdentity {
+            participant: "wrist".into(),
+            track_sid: "room:wrist".into(),
+        });
+        snapshots.frames.insert("room:wrist", frame(*b"echo!"));
         let still_image = client
             .get(format!("{base}/cameras/wrist"))
             .send()
@@ -344,6 +357,18 @@ mod tests {
             .bytes()
             .await?;
         assert_eq!(still_image.as_ref(), b"later");
+        snapshots.frames.insert(
+            "local:wrist",
+            CameraFrame {
+                received_at: Instant::now()
+                    .checked_sub(Duration::from_secs(4))
+                    .ok_or("clock cannot represent stale frame")?,
+                ..frame(*b"stale")
+            },
+        );
+        let unavailable = client.get(format!("{base}/cameras/wrist")).send().await?;
+        assert_eq!(unavailable.status(), StatusCode::NOT_FOUND);
+        assert!(!snapshots.camera_frame_availability(Instant::now())["wrist"]);
         server.abort();
         Ok(())
     }
