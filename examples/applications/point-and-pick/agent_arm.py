@@ -23,6 +23,7 @@ the station or the simulator and runs this with everything on.
 """
 
 import asyncio
+import json
 import os
 import time
 from collections.abc import Coroutine
@@ -36,6 +37,7 @@ from calibrate_wrist_camera import CALIBRATION_FILE
 from cyclopts import App, Parameter
 from numpy.typing import NDArray
 from point_and_pick.arm_power import offer_release, power_on
+from point_and_pick.camera_intrinsics import fit_to_size
 from point_and_pick.laptop_camera import (
     TYPICAL_HORIZONTAL_FOV_DEG,
     LaptopCamera,
@@ -244,11 +246,23 @@ async def _start_scene(
         horizontal_fov_from_file(lens) if lens.exists() else TYPICAL_HORIZONTAL_FOV_DEG
     )
 
+    lens_size = None
+    if lens.exists():
+        data = json.loads(lens.read_text())
+        if "image_width" in data:
+            lens_size = (int(data["image_width"]), int(data["image_height"]))
+
     async def frame() -> tuple:
         if laptop is not None:
-            return await asyncio.to_thread(lambda: next(laptop.frames()))
-        snapshot = await station.camera_jpeg(source)
-        return decode_jpeg(snapshot.jpeg), time.time()
+            image, captured = await asyncio.to_thread(lambda: next(laptop.frames()))
+        else:
+            snapshot = await station.camera_jpeg(source)
+            image, captured = decode_jpeg(snapshot.jpeg), time.time()
+        # Every frame at the lens's size: a phone over LiveKit switches
+        # resolution, and boxes, table positions and rays all assume one size.
+        if lens_size is not None:
+            image = fit_to_size(image, *lens_size)
+        return image, captured
 
     image, _ = await frame()
     height, width = image.shape[:2]

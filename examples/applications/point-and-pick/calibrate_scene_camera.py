@@ -35,6 +35,7 @@ from point_and_pick.auto_capture import AutoCapture
 from point_and_pick.camera_intrinsics import (
     CameraIntrinsics,
     calibrate_intrinsics,
+    fit_to_size,
     project_points,
     reprojection_error_px,
 )
@@ -116,12 +117,12 @@ async def lens(
         try:
             while len(saved) < views:
                 image = decode_jpeg((await station.camera_jpeg(camera)).jpeg)
+                if size is not None:
+                    try:
+                        image = fit_to_size(image, *size)
+                    except ValueError as error:
+                        raise SystemExit(f"{error}. Start again.") from None
                 height, width = image.shape[:2]
-                if size not in (None, (width, height)):
-                    raise SystemExit(
-                        f"The camera's image size changed from {size} to "
-                        f"{(width, height)} (did the phone rotate?). Start again."
-                    )
                 size = (width, height)
                 detection = finder.find(image)
                 status, color = "No board", (0, 0, 255)
@@ -222,8 +223,9 @@ async def place(
         try:
             while True:
                 frame = await grab_posed_frame(station, arm, wrist_camera)
-                scene = decode_jpeg((await station.camera_jpeg(camera)).jpeg)
-                _check_size(scene, scene_lens)
+                scene = _fit(
+                    decode_jpeg((await station.camera_jpeg(camera)).jpeg), scene_lens
+                )
                 in_scene = finder.find(scene)
                 in_wrist = finder.find(frame.image_bgr) if frame else None
                 now = time.time()
@@ -323,8 +325,9 @@ async def check(
         arm = await station.resolve_arm_name(requested_arm)
         try:
             while True:
-                image = decode_jpeg((await station.camera_jpeg(camera)).jpeg).copy()
-                _check_size(image, intrinsics)
+                image = _fit(
+                    decode_jpeg((await station.camera_jpeg(camera)).jpeg), intrinsics
+                ).copy()
 
                 def pixel(point: NDArray[np.float64]) -> tuple[int, int]:
                     u, v = project_points(
@@ -378,14 +381,12 @@ def _intrinsics(data: dict) -> CameraIntrinsics:
     )
 
 
-def _check_size(image: NDArray[np.uint8], intrinsics: CameraIntrinsics) -> None:
-    height, width = image.shape[:2]
-    if (width, height) != (intrinsics.image_width, intrinsics.image_height):
-        raise SystemExit(
-            f"The camera sends {width}x{height}, but its lens was solved at "
-            f"{intrinsics.image_width}x{intrinsics.image_height} (did the phone "
-            "rotate?). Turn it back, or run `lens` again."
-        )
+def _fit(image: NDArray[np.uint8], intrinsics: CameraIntrinsics) -> NDArray[np.uint8]:
+    """The frame at the lens's size (LiveKit switches resolution; same shape only)."""
+    try:
+        return fit_to_size(image, intrinsics.image_width, intrinsics.image_height)
+    except ValueError as error:
+        raise SystemExit(f"{error}. Turn it back, or run `lens` again.") from None
 
 
 def _board_pose(

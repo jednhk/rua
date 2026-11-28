@@ -18,7 +18,8 @@ set -euo pipefail
 
 APP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$APP/../../.." && pwd)"
-REGISTRY="${RUA_ARM_REGISTRY:-$HOME/.config/rua/so101-arm-configs/arms}"
+# Where the station reads arm calibrations (its default; `so101 setup` saves here).
+REGISTRY="${RUA_ARM_REGISTRY:-${SO101_SETUP_DIRECTORY:-${XDG_CONFIG_HOME:-$HOME/.config}/so101-setup}/arms}"
 WRIST_CAMERA="${WRIST_CAMERA:-/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0}"
 LOGS="$APP/runs/run"
 mkdir -p "$LOGS"

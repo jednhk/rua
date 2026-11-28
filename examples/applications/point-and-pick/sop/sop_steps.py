@@ -53,7 +53,13 @@ from hebbian_rua.client.contract.station_api import ArmMode
 from hebbian_rua.client.environment import load_environment
 
 APP = Path(__file__).resolve().parents[1]
-ARM_CONFIGS = Path.home() / ".config/rua/so101-arm-configs/arms"
+ARM_CONFIGS = (
+    Path(os.environ["SO101_SETUP_DIRECTORY"])
+    if os.environ.get("SO101_SETUP_DIRECTORY")
+    else Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    / "so101-setup"
+) / "arms"
+"""Where the station reads arm calibrations (its default; `so101 setup` saves here)."""
 CAMERA = os.environ.get("POINT_AND_PICK_CAMERA", "wrist")
 """The station's wrist camera; the simulator's is sim_wrist (see sim/start_sim.sh)."""
 CALIBRATION = Path(os.environ.get("POINT_AND_PICK_CALIBRATION", CALIBRATION_FILE))

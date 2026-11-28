@@ -27,6 +27,14 @@ if [[ ! -e "$WRIST_CAMERA" ]]; then
     exit 1
 fi
 
+# Arm calibrations: where `so101 setup` saves them. Builds before the move read
+# HEBBIAN_SO101_CONFIG_DIRECTORY (default ~/.config/rua/so101-arm-configs),
+# newer ones SO101_SETUP_DIRECTORY (default ~/.config/so101-setup); set both so
+# an old binary doesn't compare a stale copy against a fresh calibration.
+SO101_SETUP_DIRECTORY="${SO101_SETUP_DIRECTORY:-${XDG_CONFIG_HOME:-$HOME/.config}/so101-setup}"
+export SO101_SETUP_DIRECTORY
+export HEBBIAN_SO101_CONFIG_DIRECTORY="${HEBBIAN_SO101_CONFIG_DIRECTORY:-$SO101_SETUP_DIRECTORY}"
+
 remote=(--local-only-no-remote-cameras)
 for arg in "$@"; do
     [[ "$arg" == "--phone" ]] && remote=()

@@ -106,3 +106,28 @@ def reprojection_error_px(
     predicted = project_points(intrinsics, camera_from_board, detection.object_points)
     residuals = predicted - detection.image_points
     return float(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
+
+
+ASPECT_TOLERANCE = 0.01
+
+
+def fit_to_size(image: NDArray[np.uint8], width: int, height: int) -> NDArray[np.uint8]:
+    """`image` resized to width x height, if it has the same shape (aspect ratio).
+
+    A stream over LiveKit switches resolution with the network (a phone camera
+    sent 960x540, then 640x360, of the same picture); a lens solved at one size
+    holds at another of the same shape once the image is rescaled to it. A
+    different shape (a rotated phone, another crop) is refused: the lens doesn't
+    hold for it."""
+    image_height, image_width = image.shape[:2]
+    if (image_width, image_height) == (width, height):
+        return image
+    if (
+        abs(image_width / image_height - width / height)
+        > ASPECT_TOLERANCE * width / height
+    ):
+        raise ValueError(
+            f"The camera sends {image_width}x{image_height}, a different shape from "
+            f"the {width}x{height} its lens was solved at (did it rotate?)"
+        )
+    return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
