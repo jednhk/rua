@@ -112,46 +112,56 @@ class FindItem(Skill[FindInput]):
         self._ctx = ctx
 
     async def run(self, args: FindInput) -> SkillResult:
-        ctx = self._ctx
-        description = args.target.label
-        if description is None:
+        if args.target.label is None:
             return SkillResult.error("give the item's label")
-        failed = await go_high(ctx, keep_turn=True)
-        if failed is not None:
-            return failed
-        found = await locate(ctx, Target(label=description))
-        if isinstance(found, Located) and not found.cut_off:
-            return _found(found, "in view at the observe pose")
-        shared = ctx.shared if isinstance(ctx.shared, SharedContext) else None
-        if shared is None:
-            return SkillResult.error("no shared context to look it up in")
-        wrist_age = shared.age_s("wrist")
-        surveyed = False
-        for attempt in range(2):
-            if attempt == 1 or wrist_age is None or wrist_age > SURVEY_STALE_S:
-                if surveyed:
-                    break
-                result = await sweep(ctx)
-                if isinstance(result, SkillResult):
-                    return result
-                surveyed = True
-            entry = shared.find(description)
-            if entry is not None:
-                failed = await go_observe(ctx, entry.angle_deg)
-                if failed is not None:
-                    return failed
-                found = await locate(ctx, Target(label=entry.label))
-                if isinstance(found, Located):
-                    return _found(
-                        found,
-                        f"turned to {entry.angle_deg:+.0f} deg, where the "
-                        f"{entry.source} camera saw {entry.label!r}",
-                    )
-        return SkillResult.error(
-            f"can't find {description!r}",
-            context=shared.by_angle(),
-            hint="it may be out of view or reach",
-        )
+        found = await find_located(self._ctx, args.target.label)
+        if isinstance(found, SkillResult):
+            return found
+        located, how = found
+        return _found(located, how)
+
+
+async def find_located(
+    ctx: ArmContext, description: str
+) -> tuple[Located, str] | SkillResult:
+    """`find_item`'s steps, for other skills (a drop finds its target this
+    way): (what was found, how) or the failure. Moves the arm."""
+    failed = await go_high(ctx, keep_turn=True)
+    if failed is not None:
+        return failed
+    found = await locate(ctx, Target(label=description))
+    if isinstance(found, Located) and not found.cut_off:
+        return found, "in view at the observe pose"
+    shared = ctx.shared if isinstance(ctx.shared, SharedContext) else None
+    if shared is None:
+        return SkillResult.error("no shared context to look it up in")
+    wrist_age = shared.age_s("wrist")
+    surveyed = False
+    for attempt in range(2):
+        if attempt == 1 or wrist_age is None or wrist_age > SURVEY_STALE_S:
+            if surveyed:
+                break
+            result = await sweep(ctx)
+            if isinstance(result, SkillResult):
+                return result
+            surveyed = True
+        entry = shared.find(description)
+        if entry is not None:
+            failed = await go_observe(ctx, entry.angle_deg)
+            if failed is not None:
+                return failed
+            found = await locate(ctx, Target(label=entry.label))
+            if isinstance(found, Located):
+                return (
+                    found,
+                    f"turned to {entry.angle_deg:+.0f} deg, where the "
+                    f"{entry.source} camera saw {entry.label!r}",
+                )
+    return SkillResult.error(
+        f"can't find {description!r}",
+        context=shared.by_angle(),
+        hint="it may be out of view or reach",
+    )
 
 
 class ContextRead(Skill[NoInput]):

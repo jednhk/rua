@@ -52,6 +52,7 @@ from point_and_pick.shared_context import SharedContext
 from point_and_pick.skills.agent_loop import DEFAULT_MODEL, AgentLoop
 from point_and_pick.skills.arm import ArmContext
 from point_and_pick.skills.context_get import ContextGet
+from point_and_pick.skills.drop import TrackNDropSide, TrackNDropTop
 from point_and_pick.skills.events import AgentEvent
 from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
 from point_and_pick.skills.look import LookAt
@@ -173,6 +174,8 @@ async def _run(
                     OverviewNTurn(ctx),
                     TrackNPickTop(ctx),
                     TrackNPickSide(ctx),
+                    TrackNDropTop(ctx),
+                    TrackNDropSide(ctx),
                 ]
                 scene: SceneFeed | None = None
                 if scene_camera is not None:

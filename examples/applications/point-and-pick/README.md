@@ -28,6 +28,7 @@ scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 | Agent on the arm: `context_get` (scene camera), `locate`, `overview_n_turn` | Works in the simulator; untested on the arm | `agent_arm.py` |
 | Top pick (`track_n_pick_top`) | Lifted an extrusion 6 cm on the real arm. Centred closing reached the tape roll but closed empty, reopened and backed out; a successful roll pick is still pending | `agent_arm.py` |
 | Side pick (`track_n_pick_side`) | In the simulator it now goes in clean, closes and lifts a bottle (2 of the last 4 runs; 1 failed from a 25 mm position error, reported as a slip), but the bottle drops within about 2 s of the lift; not working yet | `agent_arm.py` |
+| Drop (`track_n_drop_top`, `track_n_drop_side`) | Implemented and unit-tested; not yet run on the arm. Finds the target like `find_item`, plans the descent in one station batch, lowers at 0.5 rad/s, opens and lifts away | `agent_arm.py`, `two_agents.py` |
 | Placing | Not built yet | |
 
 Next: verify centred closing on short objects, then measure the roughly 3 cm
@@ -472,6 +473,7 @@ send the agent events instead of the agent polling.
 | `overview_n_turn` | tool, moves | `direction_deg` (robot frame, + = robot's right), `target`, steps | found, turn, wrist image |
 | `track_n_pick_top` | tool, moves | `target`, `grip_height_mm` (optional), `fixed_jaw` | stage reached, grip, gripper opening, held on camera, stage trace |
 | `track_n_pick_side` | tool, moves | `target`, `grip_height_mm`, `fixed_jaw` | as above |
+| `track_n_drop_top`, `track_n_drop_side` | tool, moves | `target`, `drop_height_mm` (default 40) | needs something held; finds the target, lowers, opens, lifts away |
 
 The agent chooses top (low, small things) or side (tall upright things), the
 grip height and the side for the fixed jaw (which doesn't open), or declines.

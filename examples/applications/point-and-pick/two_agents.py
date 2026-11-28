@@ -37,6 +37,7 @@ from point_and_pick.scene_camera import SceneCamera, SceneSource
 from point_and_pick.shared_context import SharedContext
 from point_and_pick.skills.agent_loop import DEFAULT_MODEL, INSTRUCTIONS, AgentLoop
 from point_and_pick.skills.arm import ArmContext
+from point_and_pick.skills.drop import TrackNDropSide, TrackNDropTop
 from point_and_pick.skills.events import AgentEvent
 from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
 from point_and_pick.skills.motion import LocateSkill
@@ -139,6 +140,8 @@ async def _run(scene_camera: str | None, agent_model: str) -> None:
                         LocateSkill(ctx),
                         TrackNPickTop(ctx),
                         TrackNPickSide(ctx),
+                        TrackNDropTop(ctx),
+                        TrackNDropSide(ctx),
                         ContextRead(shared),
                     ],
                     robot=RobotTools(station, lease, arm, [WRIST_CAMERA]),
