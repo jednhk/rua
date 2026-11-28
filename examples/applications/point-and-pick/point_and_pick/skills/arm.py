@@ -60,6 +60,7 @@ NUDGE_LIMIT_RAD = 0.02
 """Largest change made to a refused target to bring a joint inside its limit."""
 LOW_TOOL_M = 0.07
 RISE_TO_M = 0.12
+RISE_HEIGHTS_M = (RISE_TO_M, 0.10, 0.09, 0.08)
 RISE_TOLERANCE_M = 0.02
 """A tool below LOW_TOOL_M first rises straight up to RISE_TO_M before a skill moves."""
 WRIST_ROLL = 4
@@ -232,20 +233,26 @@ class ArmContext:
         state = await self.station.arm(self.arm).state()
         if state.tool is None or state.tool.position[2] >= LOW_TOOL_M:
             return None
-        up = [*state.tool.position[:2], RISE_TO_M]
-        answer = await self.station.arm(self.arm).preview_pose(
-            up, QuaternionOrientation(quaternion=list(state.tool.quaternion))
-        )
-        outcome = getattr(answer, "outcome", None)
-        if (
-            not isinstance(outcome, ProjectedPoseOutcome)
-            or outcome.pose.position_error_meters > RISE_TOLERANCE_M
-        ):
-            return SkillResult.error(
-                "the tool is low and it can't rise straight up from here",
-                hint="move the arm to an open pose above the table",
+        # Highest that reaches with the orientation kept: after a pick (tool
+        # ~7 cm up, fingers tilted, 34 cm out) 12 cm didn't, and the next
+        # request was refused; anything above LOW_TOOL_M is clear.
+        for height in RISE_HEIGHTS_M:
+            if height <= state.tool.position[2]:
+                break
+            up = [*state.tool.position[:2], height]
+            answer = await self.station.arm(self.arm).preview_pose(
+                up, QuaternionOrientation(quaternion=list(state.tool.quaternion))
             )
-        return await self.move(list(outcome.pose.joints))
+            outcome = getattr(answer, "outcome", None)
+            if (
+                isinstance(outcome, ProjectedPoseOutcome)
+                and outcome.pose.position_error_meters <= RISE_TOLERANCE_M
+            ):
+                return await self.move(list(outcome.pose.joints))
+        return SkillResult.error(
+            "the tool is low and it can't rise straight up from here",
+            hint="move the arm to an open pose above the table",
+        )
 
     async def travel(
         self, joints: list[float], *, max_speed_rad_s: float = TRAVEL_SPEED_RAD_S

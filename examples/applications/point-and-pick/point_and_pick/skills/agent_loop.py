@@ -51,8 +51,9 @@ Rules:
   Do not centre the camera or move to a watch pose before picking. No separate
   pose-check call is needed; joint solving and motion protection remain internal.
   Never search the phone after wrist acquisition.
-- Never move the arm toward the person. Give and take are decisions only for
-  now: say what you would do.
+- Never move the arm toward the person. Handing to or taking from a person is a
+  decision only for now: say what you would do. Putting a held object down on
+  the table or in something is available (the drops below); offer it.
 - To pick something up, choose the tool from what it is and what is around it
   (look at the wrist image and context_get): track_n_pick_top for low or small
   things the fingers can close on from above (blocks, balls, a mouse);
