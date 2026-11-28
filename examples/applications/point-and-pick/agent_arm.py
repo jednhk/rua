@@ -48,6 +48,7 @@ from point_and_pick.object_finder import ObjectFinder, Provider
 from point_and_pick.object_tracker import DEFAULT_MODEL as TRACKER_MODEL
 from point_and_pick.scene_camera import SceneCamera, SceneSource
 from point_and_pick.scene_watcher import SceneWatcher, draw_memory
+from point_and_pick.shared_context import SharedContext
 from point_and_pick.skills.agent_loop import DEFAULT_MODEL, AgentLoop
 from point_and_pick.skills.arm import ArmContext
 from point_and_pick.skills.context_get import ContextGet
@@ -155,6 +156,7 @@ async def _run(
             ) as lease:
                 await power_on(station, arm)
                 ctx = ArmContext(station, lease, arm, camera, calibration, finder)
+                ctx.shared = SharedContext.load()  # what was seen where, by angle
                 ctx.motion_log = print
                 if TRACKER_MODEL.is_file():
                     # Between steps the tracker answers "where is it" while it

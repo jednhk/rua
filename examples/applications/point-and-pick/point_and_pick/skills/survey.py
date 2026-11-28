@@ -1,44 +1,85 @@
-"""Agent skills for surveying with the wrist camera: `observe_workspace` and `find_item`.
+"""Skills around the observe pose and the shared context, for the two agents.
 
-`observe_workspace`: go to the survey pose, turn the base through the front
-half taking a photo at each turn, list the objects in all the photos with
-one vision-model call (see workspace.py), and end facing straight ahead.
+The observe pose: tool high and close to the base, camera tilted down at the
+table, image upright (workspace.py). "Look at angle X" always means: go to the
+observe pose and turn only the shoulder pan to X (+ = the robot's left).
+What was seen where lives in the shared context (shared_context.py), keyed by
+that angle, written by both cameras.
 
-`find_item`: go up to the survey pose (keeping the base's turn) and look in
-the current view; if it isn't there, look it up in the survey (redone first
-if missing or older than SURVEY_STALE_S), turn the base so it sits at the
-image's centre and find it there; if the survey doesn't have it, survey once
-more, then report that it can't be found and what was seen. On success the
-wrist tracker follows it, ready for a pick.
-
-Both move the arm in one call: each move is still checked by the station,
-capped at the contact speed, and turns only the base at the survey pose.
+Wrist agent (moves the arm): go_observe, observe_workspace, find_item,
+context_read (plus locate, the picks and stop elsewhere).
+Scene agent (never moves the arm): scene_observe, request_look,
+context_read. request_look hands the wrist agent an event; the wrist agent
+decides and moves, so the arm keeps a single owner.
 """
 
+from collections.abc import Callable
+
+from pydantic import Field
+
+from point_and_pick.shared_context import SharedContext
 from point_and_pick.skills.arm import ArmContext, Located, Target, locate
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
-from point_and_pick.workspace import SURVEY_STALE_S, Survey, go_high, sweep
+from point_and_pick.workspace import (
+    SURVEY_STALE_S,
+    go_high,
+    go_observe,
+    scene_items,
+    sweep,
+)
+
+ANGLE_FIELD = Field(
+    ge=-110,
+    le=110,
+    description="Base angle in degrees at the observe pose (+ = the robot's left).",
+)
 
 
-class ObserveInput(SkillInput):
+class NoInput(SkillInput):
     pass
 
 
-class ObserveWorkspace(Skill[ObserveInput]):
-    name = "observe_workspace"
+class AngleInput(SkillInput):
+    angle_deg: float = ANGLE_FIELD
+
+
+class GoObserve(Skill[AngleInput]):
+    name = "go_observe"
     description = (
-        "Survey the table with the wrist camera: move high, turn the base "
-        "through the front 180 degrees taking photos, and list every pickable "
-        "object with where it was seen (base turn, rough table position). "
-        "Use it to answer what is on the table, or before finding something."
+        "Move to the observe pose (high, camera tilted down at the table) turned "
+        "to a base angle; only the shoulder pan turns once there. Use it to look "
+        "at an angle from the shared context or a scene request."
     )
-    input_model = ObserveInput
+    input_model = AngleInput
     moves_arm = True
 
     def __init__(self, ctx: ArmContext) -> None:
         self._ctx = ctx
 
-    async def run(self, args: ObserveInput) -> SkillResult:
+    async def run(self, args: AngleInput) -> SkillResult:
+        failed = await go_observe(self._ctx, args.angle_deg)
+        if failed is not None:
+            return failed
+        frame = await self._ctx.wrist_frame()
+        return SkillResult(
+            {"at_angle_deg": args.angle_deg}, cameras={"wrist": frame.jpeg}
+        )
+
+
+class ObserveWorkspace(Skill[NoInput]):
+    name = "observe_workspace"
+    description = (
+        "Survey the table with the wrist camera from the observe pose: turn the "
+        "base through the front 180 degrees taking photos, list every pickable "
+        "object by base angle, and store it in the shared context."
+    )
+    input_model = NoInput
+    moves_arm = True
+
+    def __init__(self, ctx: ArmContext) -> None:
+        self._ctx = ctx
+
+    async def run(self, args: NoInput) -> SkillResult:
         survey = await sweep(self._ctx)
         if isinstance(survey, SkillResult):
             return survey
@@ -59,10 +100,10 @@ class FindInput(SkillInput):
 class FindItem(Skill[FindInput]):
     name = "find_item"
     description = (
-        "Find an item with the wrist camera: move high and look; if it isn't in "
-        "view, use the workspace survey (made or refreshed if needed) to turn "
-        "the base towards it and box it. Says so if it can't be found. Use it "
-        "before picking something that may not be in the wrist view."
+        "Find an item with the wrist camera: from the observe pose look in the "
+        "current view; if it isn't there, turn to its angle from the shared "
+        "context (surveying first if the wrist hasn't looked recently, and once "
+        "more before giving up) and box it. Says so if it can't be found."
     )
     input_model = FindInput
     moves_arm = True
@@ -80,35 +121,105 @@ class FindItem(Skill[FindInput]):
             return failed
         found = await locate(ctx, Target(label=description))
         if isinstance(found, Located) and not found.cut_off:
-            return _found(found, "in view after moving up")
-
-        survey = ctx.workspace if isinstance(ctx.workspace, Survey) else None
-        fresh = survey is not None and survey.age_s < SURVEY_STALE_S
+            return _found(found, "in view at the observe pose")
+        shared = ctx.shared if isinstance(ctx.shared, SharedContext) else None
+        if shared is None:
+            return SkillResult.error("no shared context to look it up in")
+        wrist_age = shared.age_s("wrist")
+        surveyed = False
         for attempt in range(2):
-            if not fresh or attempt == 1:
+            if attempt == 1 or wrist_age is None or wrist_age > SURVEY_STALE_S:
+                if surveyed:
+                    break
                 result = await sweep(ctx)
                 if isinstance(result, SkillResult):
                     return result
-                survey = result
-            assert survey is not None
-            item = survey.best_match(description)
-            if item is not None and item.face_joints is not None:
-                failed = await ctx.move(item.face_joints)
+                surveyed = True
+            entry = shared.find(description)
+            if entry is not None:
+                failed = await go_observe(ctx, entry.angle_deg)
                 if failed is not None:
                     return failed
-                found = await locate(ctx, Target(label=item.label))
+                found = await locate(ctx, Target(label=entry.label))
                 if isinstance(found, Located):
                     return _found(
-                        found, f"turned to where the survey saw {item.label!r}"
+                        found,
+                        f"turned to {entry.angle_deg:+.0f} deg, where the "
+                        f"{entry.source} camera saw {entry.label!r}",
                     )
-            if not fresh:
-                break  # this survey was just made; don't make another
-        seen = [] if survey is None else [item.label for item in survey.items]
         return SkillResult.error(
             f"can't find {description!r}",
-            survey_saw=seen,
-            hint="it may be out of the survey's view or reach",
+            context=shared.by_angle(),
+            hint="it may be out of view or reach",
         )
+
+
+class ContextRead(Skill[NoInput]):
+    name = "context_read"
+    description = (
+        "What is around the robot, by base angle at the observe pose, from both "
+        "cameras, and how long ago each looked. Nothing moves."
+    )
+    input_model = NoInput
+
+    def __init__(self, shared: SharedContext) -> None:
+        self._shared = shared
+
+    async def run(self, args: NoInput) -> SkillResult:
+        return SkillResult(self._shared.by_angle())
+
+
+class SceneObserve(Skill[NoInput]):
+    name = "scene_observe"
+    description = (
+        "Look with the scene camera: list the pickable objects it sees, each at "
+        "the base angle that would bring it into the wrist camera's view, and "
+        "store them in the shared context. Nothing moves."
+    )
+    input_model = NoInput
+
+    def __init__(self, ctx: ArmContext, shared: SharedContext) -> None:
+        self._ctx = ctx
+        self._shared = shared
+
+    async def run(self, args: NoInput) -> SkillResult:
+        items = await scene_items(self._ctx)
+        if isinstance(items, str):
+            return SkillResult.error(items)
+        self._shared.update("scene", items)
+        return SkillResult(
+            {
+                "items": [
+                    {
+                        "label": i.label,
+                        "angle_deg": round(i.angle_deg),
+                        "table_mm": i.table_mm,
+                    }
+                    for i in items
+                ]
+            }
+        )
+
+
+class LookInput(SkillInput):
+    angle_deg: float = ANGLE_FIELD
+    reason: str = Field(description="What to look for there, and why.")
+
+
+class RequestLook(Skill[LookInput]):
+    name = "request_look"
+    description = (
+        "Ask the wrist agent to go to the observe pose turned to a base angle and "
+        "look (it decides and moves; you never move the arm)."
+    )
+    input_model = LookInput
+
+    def __init__(self, send: Callable[[float, str], None]) -> None:
+        self._send = send
+
+    async def run(self, args: LookInput) -> SkillResult:
+        self._send(args.angle_deg, args.reason)
+        return SkillResult({"requested": True, "angle_deg": args.angle_deg})
 
 
 def _found(found: Located, how: str) -> SkillResult:

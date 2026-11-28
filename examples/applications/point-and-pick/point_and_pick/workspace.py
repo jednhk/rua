@@ -36,6 +36,8 @@ from point_and_pick.camera_intrinsics import project_points
 from point_and_pick.kinematics import ArmKinematics
 from point_and_pick.object_finder import ViewObject
 from point_and_pick.rigid_transforms import invert
+from point_and_pick.scene_camera import FIXED_POSE
+from point_and_pick.shared_context import ContextItem
 from point_and_pick.skills.arm import ArmContext, object_geometry, same_thing
 from point_and_pick.skills.base import SkillResult
 from point_and_pick.skills.look import pan_to_face
@@ -74,6 +76,8 @@ class WorkspaceItem:
     """Rough position on the table (wrist camera from the survey pose, ~3 cm)."""
     face_joints: list[float] | None
     """The survey pose turned so it sits at the wrist image's horizontal centre."""
+    angle_deg: float | None = None
+    """The observe-pose turn of `face_joints` (+ = the robot's left)."""
 
 
 @dataclass
@@ -196,21 +200,18 @@ async def survey_pose(ctx: ArmContext) -> list[float] | str:
     return straight
 
 
-async def go_high(ctx: ArmContext, keep_turn: bool = True) -> SkillResult | None:
-    """Move to the survey pose; with `keep_turn`, at the base's current turn.
-    None when there, else the failure."""
+async def go_observe(ctx: ArmContext, angle_deg: float) -> SkillResult | None:
+    """Go to the observe pose turned to `angle_deg` (+ = the robot's left):
+    the observe pose with only the shoulder pan changed. None when there."""
     survey = await survey_pose(ctx)
     if isinstance(survey, str):
         return SkillResult.error(survey)
     kinematics = await ctx.kinematics()
-    target = list(survey)
-    current = await ctx.joints()
-    if keep_turn:
-        turned = with_turn(
-            kinematics, survey, math.degrees(heading_of(kinematics, current))
+    target = with_turn(kinematics, survey, angle_deg)
+    if target is None:
+        return SkillResult.error(
+            f"a {angle_deg:+.0f} deg turn is past the base's limits"
         )
-        if turned is not None:
-            target = turned
     failed = await ctx.clear_of_table()
     if failed is not None:
         return failed
@@ -229,6 +230,18 @@ async def go_high(ctx: ArmContext, keep_turn: bool = True) -> SkillResult | None
             hint="raise the arm first",
         )
     return await ctx.travel(target)
+
+
+async def go_high(ctx: ArmContext, keep_turn: bool = True) -> SkillResult | None:
+    """Go to the observe pose; with `keep_turn`, at the base's current turn,
+    else straight ahead."""
+    angle = 0.0
+    if keep_turn:
+        kinematics = await ctx.kinematics()
+        angle = math.degrees(heading_of(kinematics, await ctx.joints()))
+        limit = math.degrees(min(-kinematics.lower[PAN], kinematics.upper[PAN])) - 5
+        angle = max(-limit, min(limit, angle))
+    return await go_observe(ctx, angle)
 
 
 async def sweep(ctx: ArmContext) -> Survey | SkillResult:
@@ -269,6 +282,22 @@ async def sweep(ctx: ArmContext) -> Survey | SkillResult:
         if failed is not None:
             return failed
     ctx.workspace = result
+    shared = getattr(ctx, "shared", None)
+    if shared is not None:
+        shared.update(
+            "wrist",
+            [
+                ContextItem(
+                    item.label,
+                    item.angle_deg,
+                    "wrist",
+                    result.taken_unix_s,
+                    item.table_mm,
+                )
+                for item in result.items
+                if item.angle_deg is not None
+            ],
+        )
     return result
 
 
@@ -288,7 +317,8 @@ def _item(
         table_mm = [round(v * 1000) for v in point[:2]]
         aim = np.array([point[0], point[1], (height or 0.04) / 2])
         face = pan_to_face(ctx.calibration, kinematics, joints, aim)
-    return WorkspaceItem(found.label, turn, found.box_px, table_mm, face)
+    angle = None if face is None else math.degrees(heading_of(kinematics, face))
+    return WorkspaceItem(found.label, turn, found.box_px, table_mm, face, angle)
 
 
 ROLL = 4
@@ -348,3 +378,38 @@ def _upright_roll(
     if best is None or best[0] < UPRIGHT_MIN:
         return None
     return best[1], best[2]
+
+
+async def scene_items(ctx: ArmContext) -> list[ContextItem] | str:
+    """What the scene camera sees now, each as the observe-pose angle that
+    would centre it in the wrist image (one vision-model call)."""
+    if ctx.scene is None:
+        return "no scene camera calibrated to the robot"
+    survey = await survey_pose(ctx)
+    if isinstance(survey, str):
+        return survey
+    image = ctx.scene.latest()
+    objects, _ = await ctx.finder.list_views([("The scene camera's view.", image)])
+    kinematics = await ctx.kinematics()
+    now = time.time()
+    items = []
+    for found in objects:
+        point, _, height = object_geometry(
+            ctx.scene.camera.calibration, FIXED_POSE, found.box_px, image
+        )
+        if point is None:
+            continue
+        aim = np.array([point[0], point[1], (height or 0.04) / 2])
+        face = pan_to_face(ctx.calibration, kinematics, survey, aim)
+        if face is None:
+            continue
+        items.append(
+            ContextItem(
+                found.label,
+                math.degrees(heading_of(kinematics, face)),
+                "scene",
+                now,
+                [round(v * 1000) for v in point[:2]],
+            )
+        )
+    return items

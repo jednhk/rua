@@ -180,6 +180,8 @@ class ArmContext:
     motion_log: Callable[[str], None] | None = None
     last_located: "tuple[float, Located] | None" = None
     """The latest `locate` result and when, for a live view to draw."""
+    shared: object | None = None
+    """The context both agents share (`shared_context.SharedContext`)."""
     workspace: object | None = None
     """The latest wrist-camera survey (`workspace.Survey`): what was seen where."""
     tracker: "WristTracker | None" = None

@@ -140,6 +140,18 @@ measurements. Keep it current when behaviour changes.
   once with the station's pose check and kept in
   `calibration/survey_pose.json`; the station only solves it approximately,
   so the wrist roll is set afterwards for an upright image.
+- **Observe pose, shared context, two agents (user design).** The survey
+  pose is *the* observe pose; "look at angle X" = observe pose + shoulder pan
+  to X (+ = robot's left). What was seen lives in one shared context keyed by
+  that angle (`shared_context.py`, `runs/shared_context.json`): the wrist
+  sweep writes each item at the angle that centres it; the scene camera's
+  items are converted to the same angle through the arm model and wrist
+  calibration. `two_agents.py` runs a wrist agent (only one that moves the
+  arm: go_observe, observe_workspace, find_item, locate, picks, stop) and a
+  scene agent (scene_observe, request_look, context_read; never moves the
+  arm). Typed lines go to the wrist agent; "scene:" lines to the scene agent.
+  request_look becomes a wrist-agent event; the wrist agent decides. The
+  scene agent looks only when asked.
 - **Hardware direction:** a depth scene camera handles pointing and the scene
   memory in 3D; the wrist camera handles final alignment. Depth alone is 1–3 cm
   off, too loose to grasp blind. Hover from depth, centre with the wrist
