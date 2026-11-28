@@ -42,6 +42,8 @@ class WatcherUpdate:
     intents: list[HandIntent]
     activity: tuple[str, str] | None = None
     """(activity, likely next) when what the person is doing has changed."""
+    listing_frame: NDArray[np.uint8] | None = None
+    """The frame a listing that just finished analysed: its boxes are in it."""
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,7 @@ class _Listing:
     future: Future
     world_from_camera: NDArray[np.float64]
     captured: float
+    frame: NDArray[np.uint8]
 
 
 class SceneWatcher:
@@ -105,12 +108,13 @@ class SceneWatcher:
         future = self._listings.submit(
             lambda: asyncio.run(self._finder.list_objects(earlier, frame, context))
         )
-        self._listing = _Listing(future, pose, captured)
+        self._listing = _Listing(future, pose, captured, frame)
 
     def poll(self) -> WatcherUpdate:
         """Fold in a finished listing; collect finished answers and hand intents."""
         new_items: list[Item] = []
         changed_activity: tuple[str, str] | None = None
+        listing_frame: NDArray[np.uint8] | None = None
         if self._listing is not None and self._listing.future.done():
             listing, self._listing = self._listing, None
             try:
@@ -136,6 +140,7 @@ class SceneWatcher:
                 ):
                     changed_activity = (answer.activity, answer.likely_next)
                 self.listings_done += 1
+                listing_frame = listing.frame
         answered = []
         for question, future in list(self._pending_answers):
             if future.done():
@@ -156,6 +161,7 @@ class SceneWatcher:
             answers=answered,
             intents=intents,
             activity=changed_activity,
+            listing_frame=listing_frame,
         )
 
     def decide_intent(

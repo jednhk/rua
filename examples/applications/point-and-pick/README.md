@@ -361,7 +361,10 @@ from the camera and merges repeat sightings. Every 7 s a frame is kept; every 15
 a listing sends two photos (a kept frame at least 5 s old, and the current
 frame). The model says which photos each object is in and only objects in both
 are kept, which drops things passing through and one-off misreads; boxes are
-for the current frame. From an unmoved camera,
+for the current frame. Between listings, `box_follower.py` keeps the boxes on
+their objects: every 0.5 s it template-matches each object's crop near its
+last box (about 25 ms for four objects), and hides a box after about 2 s of
+failed matches, until a listing sees the object again. From an unmoved camera,
 overlapping boxes are the same object however it's worded; otherwise a similar
 label within 6° is. An object of the same kind that wasn't seen in its old
 spot is treated as moved, and an object listed twice in one answer is dropped.
@@ -461,6 +464,7 @@ compare.
 | `point_and_pick/hand_follower.py` | Keeps a hand centred: prediction plus pan/tilt aiming (steps 2 and 3b) |
 | `point_to_table.py` | Step 3a command line: point at the table |
 | `point_and_pick/pointing.py` | Pointing gesture, 3D finger ray, table intersection |
+| `point_and_pick/box_follower.py` | Keeps scene boxes on their objects between listings (template matching); hides lost ones |
 | `point_and_pick/pointing_lock.py` | Locks a steady table point or pointing line; `SteadyLineLock` holds it 1.5 s |
 | `laptop_pointing.py` | Pointing and object finding on the laptop camera, no robot |
 | `point_and_pick/laptop_camera.py` | Laptop camera frames and an estimated lens model |

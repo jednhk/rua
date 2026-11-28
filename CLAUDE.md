@@ -95,6 +95,13 @@ measurements. Keep it current when behaviour changes.
   reliable; distances from the wrist or laptop camera are 1–5 cm off.
   Relations (left/right/between) come from directions. Add distances only with
   an uncertainty: box bottom-centre, triangulation, or a depth camera.
+- **Scene listings (on hold, laptop-tested only):** every 15 s, two photos
+  about 7 s apart. The model says which photos each object is in, and code keeps
+  objects in both: told to filter by itself, the model kept an object seen in
+  only one photo. Between listings, `box_follower.py` template-matches boxes
+  every 0.5 s and hides a box after 2 s of misses. A model-side "previous list"
+  prompt was tried and replaced by this. Not yet tried live: the follower runs
+  in the camera loop (~26 ms per check); move it to a thread if video hitches.
 - **Pointing:** finger extension ratios (tip-to-wrist over knuckle-to-wrist),
   3D or 2D, thresholds measured on a real hand (`pointing.py`). Hysteresis of 3
   frames, One Euro landmark smoothing, MediaPipe confidences 0.7/0.5/0.5, and

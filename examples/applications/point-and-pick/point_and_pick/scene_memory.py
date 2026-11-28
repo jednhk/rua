@@ -64,6 +64,8 @@ class Item:
     last_seen: float = 0.0
     view: NDArray[np.float64] | None = None
     """Camera orientation (3x3) when last seen; boxes compare only within one view."""
+    hidden: bool = False
+    """Couldn't be found locally since the last listing (see `box_follower`)."""
 
     @property
     def bearing_deg(self) -> float:
@@ -235,15 +237,21 @@ class SceneMemory:
             item.view = view
             item.times_seen += 1
             item.last_seen = time_s
+            item.hidden = False
         self.last_listing = time_s
         return new_items
 
     def visible(self) -> list[Item]:
-        """Items the newest listing saw, left to right: what is on screen now."""
+        """Items the newest listing saw and that haven't been lost since, left to
+        right: what is on screen now."""
         if self.last_listing is None:
             return []
         return sorted(
-            (i for i in self.items if i.last_seen == self.last_listing),
+            (
+                i
+                for i in self.items
+                if i.last_seen == self.last_listing and not i.hidden
+            ),
             key=lambda i: i.bearing_deg,
         )
 

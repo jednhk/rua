@@ -43,6 +43,7 @@ import cv2
 import numpy as np
 from cyclopts import App, Parameter
 from numpy.typing import NDArray
+from point_and_pick.box_follower import BoxFollower
 from point_and_pick.hand_detector import (
     DETECTION_CONFIDENCE,
     TRACKING_CONFIDENCE,
@@ -220,6 +221,7 @@ class _Session:
             SceneWatcher(finder, calibration, scene_interval_s) if scene else None
         )
         self.questions = QuestionReader() if scene else None
+        self.follower = BoxFollower(calibration) if scene else None
         self.steady = SteadyLineLock()
         self.waiting_for_release = False
         self.result: tuple[NDArray[np.uint8], float] | None = None
@@ -279,6 +281,10 @@ class _Session:
             return
         self.watcher.offer(image, captured)
         update = self.watcher.poll()
+        if self.follower is not None:
+            if update.listing_frame is not None:
+                self.follower.reset(update.listing_frame, self.watcher.memory.visible())
+            self.follower.update(image, time.time())
         for item in update.new_items:
             print(f"Remembered: {item.number} {item.label} ({item.side()})")
         if update.activity is not None:
