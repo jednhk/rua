@@ -57,6 +57,11 @@ from point_and_pick.skills.motion import VIEW_MATCH_FRACTION
 from point_and_pick.station_frames import PosedFrame
 
 REFINE_LIMIT_M = 0.04
+PRE_GRASP_REFINE_LIMIT_M = 0.06
+"""Largest correction at the pre-grasp view, the closest and best one: the
+wrist estimate from the observe pose reads objects 2-4 cm short, and a real
+41 mm forward correction was refused at 40 mm (the camera showed the tape roll
+at the top of its view, the fingertips over empty board)."""
 """Largest correction to the object's position after hovering or centring."""
 CENTRE_TOLERANCE_M = 0.003
 """Sideways offsets smaller than this are left alone (6 mm left a side grasp
@@ -108,6 +113,16 @@ class GraspInput(SkillInput):
         ge=15,
         le=250,
         description="Height above the table to close the fingers at (mm).",
+    )
+    part: str | None = Field(
+        None,
+        description=(
+            "Grip only this part of the object, named so the camera can box it "
+            "(e.g. 'the right side of the red tape roll's wall'). For a ring or "
+            "anything hollow, name a side wall (left or right as seen from the "
+            "robot): the jaws close across it, one in the hole, and an error in "
+            "reach along the wall doesn't matter. Closes centred on the part."
+        ),
     )
     rim_wall_mm: int | None = Field(
         None,
@@ -198,9 +213,10 @@ class _GraspSkill(Skill[GraspInput]):
             result.data["trace"] = self._trace
             return result
 
-        found = _recent_sighting(ctx, args.target, joints)
+        target = Target(label=args.part) if args.part else args.target
+        found = _recent_sighting(ctx, target, joints)
         if found is None:
-            found = await locate(ctx, args.target)
+            found = await locate(ctx, target)
         if isinstance(found, str):
             return SkillResult.error(found, in_wrist_view=False)
         joints = await ctx.joints()
@@ -242,6 +258,7 @@ class _GraspSkill(Skill[GraspInput]):
             args.fixed_jaw,
             _rim_wall(args),
             object_height_m=found.best_height_m,
+            force_centred=args.part is not None,
         )
         if isinstance(grasp, str):
             other = "track_n_pick_side" if self.kind == "top" else "track_n_pick_top"
@@ -428,6 +445,7 @@ class _GraspSkill(Skill[GraspInput]):
             args.fixed_jaw,
             _rim_wall(args),
             object_height_m=object_height,
+            force_centred=args.part is not None,
         )
         if isinstance(grasp, str):
             return SkillResult.error(grasp, stage_reached="hover_verified")
@@ -498,6 +516,12 @@ class _GraspSkill(Skill[GraspInput]):
         Returns the grasp to use, the sideways correction (mm) and the half
         width, or the failure."""
         ctx = self._ctx
+        stepped = await self._step_forward_while_beyond_view(
+            label, grasp, half_width, args
+        )
+        if isinstance(stepped, SkillResult):
+            return stepped
+        grasp = stepped
         measured = await self._measure_from_pre_grasp(label, grasp)
         if measured is None:
             return grasp, 0, half_width
@@ -531,7 +555,7 @@ class _GraspSkill(Skill[GraspInput]):
             and abs(new_half_width - half_width) <= WIDTH_TOLERANCE_M / 2
         ):
             return grasp, 0, half_width
-        if float(np.hypot(sideways, forward)) > REFINE_LIMIT_M:
+        if float(np.hypot(sideways, forward)) > PRE_GRASP_REFINE_LIMIT_M:
             return SkillResult.error(
                 f"at the pre-grasp pose it is {sideways * 1000:.0f} mm to the side "
                 f"and {forward * 1000:.0f} mm forward of the plan",
@@ -552,6 +576,7 @@ class _GraspSkill(Skill[GraspInput]):
             args.fixed_jaw,
             _rim_wall(args),
             object_height_m=grasp.object_height_m,
+            force_centred=args.part is not None,
         )
         if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
             return SkillResult.error(
@@ -566,6 +591,49 @@ class _GraspSkill(Skill[GraspInput]):
             return _stage(failed, "pre_grasp")
         self._note(f"re-planned: grip {_mm(regrasp.grip_m)}, {regrasp.description}")
         return regrasp, round(sideways * 1000), new_half_width
+
+    async def _step_forward_while_beyond_view(
+        self, label: str, grasp: GraspPlan, half_width: float, args: GraspInput
+    ) -> GraspPlan | SkillResult:
+        """While the object runs off the image's far edge at the pre-grasp
+        view, it is further out than planned: shift the plan FORWARD_STEP_M
+        out, move to the new pre-grasp pose and look again (at most
+        MAX_FORWARD_STEPS times). The wrist estimate from the observe pose
+        reads objects 2-4 cm short; cut off at that edge, the forward
+        correction can't be measured and the jaws closed on air."""
+        ctx = self._ctx
+        for _ in range(MAX_FORWARD_STEPS):
+            found = await locate(ctx, Target(label=label))
+            if isinstance(found, str) or not _beyond_far_edge(ctx, found, grasp):
+                return grasp
+            heading = heading_from_pan_axis(grasp.object_m)
+            moved = grasp.object_m + FORWARD_STEP_M * heading
+            regrasp = await plan_grasp(
+                ctx.station,
+                ctx.arm,
+                self.kind,
+                moved,
+                half_width,
+                args.fixed_jaw,
+                _rim_wall(args),
+                object_height_m=grasp.object_height_m,
+                force_centred=args.part is not None,
+            )
+            if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
+                return SkillResult.error(
+                    "it is further out than planned and the grasp there can't be "
+                    "reached",
+                    stage_reached="pre_grasp",
+                )
+            failed = await ctx.move(regrasp.path[0])
+            if failed is not None:
+                return _stage(failed, "pre_grasp")
+            self._note(
+                f"cut off at the far edge of the view: stepped "
+                f"{FORWARD_STEP_M * 1000:.0f} mm forward, grip {_mm(regrasp.grip_m)}"
+            )
+            grasp = regrasp
+        return grasp
 
     async def _measure_from_pre_grasp(
         self, label: str, grasp: GraspPlan
@@ -944,6 +1012,38 @@ def _recent_sighting(
 
 def _rim_wall(args: GraspInput) -> float | None:
     return None if args.rim_wall_mm is None else args.rim_wall_mm / 1000
+
+
+FORWARD_STEP_M = 0.03
+MAX_FORWARD_STEPS = 2
+"""Steps out when the object runs off the far edge of the pre-grasp view
+(together within PRE_GRASP_REFINE_LIMIT_M)."""
+FAR_EDGE_MARGIN = 0.02
+"""A box this close (share of the image size) to an edge touches it."""
+
+
+def _beyond_far_edge(ctx: ArmContext, found: Located, grasp: GraspPlan) -> bool:
+    """Whether the object's box touches the image edge that lies further out
+    along the heading from the pan axis (the camera geometry says which edge
+    that is), i.e. part of it is beyond the view, further out than planned."""
+    heading = heading_from_pan_axis(grasp.object_m)
+    p = ctx.calibration.project_world_points(
+        found.frame.tool, np.array([grasp.object_m, grasp.object_m + 0.01 * heading])
+    )
+    direction = p[1] - p[0]
+    norm = float(np.linalg.norm(direction))
+    if norm < 1e-6:
+        return False
+    dx, dy = direction / norm
+    height, width = found.frame.image_bgr.shape[:2]
+    x1, y1, x2, y2 = found.box_px
+    mx, my = FAR_EDGE_MARGIN * width, FAR_EDGE_MARGIN * height
+    return bool(
+        (dx > 0.5 and x2 >= width - mx)
+        or (dx < -0.5 and x1 <= mx)
+        or (dy > 0.5 and y2 >= height - my)
+        or (dy < -0.5 and y1 <= my)
+    )
 
 
 LOW_OBJECT_M = 0.05

@@ -138,9 +138,16 @@ class GraspTests(unittest.IsolatedAsyncioTestCase):
         skill = grasp.TrackNPickTop(ctx)
         skill._trace = []
         args = grasp.TopInput(target=grasp.Target(label="red tape roll"))
+
         # WHY: A row crossing the hole measures a wall; it must not narrow the
         # opening below the roll's outside diameter during the closer check.
+        async def not_beyond_view(label, grasp_plan, half_width, args):  # noqa: ANN001, ANN202
+            return grasp_plan
+
         with (
+            patch.object(
+                skill, "_step_forward_while_beyond_view", side_effect=not_beyond_view
+            ),
             patch.object(
                 skill, "_measure_from_pre_grasp", return_value=(0.005, 0.015, 0.0)
             ),

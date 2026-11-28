@@ -66,6 +66,11 @@ WRIST_ROLL = 4
 ROLL_FIRST_RAD = np.radians(30)
 """A travel move that turns wrist roll more than this rolls first, on its own."""
 CONTACT_SPEED_RAD_S = 0.5
+TRAVEL_SPEED_RAD_S = 1.0
+"""Moves with the tool high and away from objects (observe pose, hover, look,
+base turns at the observe pose); everything near an object stays at the
+contact speed. Under the profile's 2.5 rad/s ceiling."""
+REBOX_SKIP_FRACTION = 0.25
 """Speed cap for every skill move (rule R3: at most 0.5 rad/s near contact)."""
 PLAN_FRESH_S = 60.0
 PLAN_MAX_JOINT_CHANGE_RAD = 0.02
@@ -239,7 +244,7 @@ class ArmContext:
         return await self.move(list(outcome.pose.joints))
 
     async def travel(
-        self, joints: list[float], *, max_speed_rad_s: float = CONTACT_SPEED_RAD_S
+        self, joints: list[float], *, max_speed_rad_s: float = TRAVEL_SPEED_RAD_S
     ) -> SkillResult | None:
         """Move to a pose away from the table (hover, look): roll first if it's a big roll.
 
@@ -273,7 +278,7 @@ class ArmContext:
         targets = list(joints)
         for _ in range(len(targets) + 1):
             result = await self.lease.arm(self.arm).move_to_joints(
-                targets, max_joint_speed=min(max_speed_rad_s, CONTACT_SPEED_RAD_S)
+                targets, max_joint_speed=min(max_speed_rad_s, TRAVEL_SPEED_RAD_S)
             )
             match = OUT_OF_RANGE.search(result.detail or "")
             if result.outcome is not ResultOutcome.REJECTED or match is None:
@@ -487,7 +492,12 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
     ctx.wrist_acquired.update(
         {label, str(description)} if target.box is None else {label}
     )
-    if rebox and tracked is None:
+    # The second, zoomed box only adds detail for small boxes; one already a
+    # quarter of the image or more gains little for its 3-4 s.
+    large = min(box[2] - box[0], box[3] - box[1]) >= REBOX_SKIP_FRACTION * min(
+        height, width
+    )
+    if rebox and tracked is None and not large:
         tighter = await ctx.finder.rebox(frame.image_bgr, box, label)
         if tighter.found is not None:
             box = tighter.found.box_px

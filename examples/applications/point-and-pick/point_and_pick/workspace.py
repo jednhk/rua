@@ -38,7 +38,12 @@ from point_and_pick.object_finder import ViewObject
 from point_and_pick.rigid_transforms import invert
 from point_and_pick.scene_camera import FIXED_POSE
 from point_and_pick.shared_context import ContextItem
-from point_and_pick.skills.arm import ArmContext, object_geometry, same_thing
+from point_and_pick.skills.arm import (
+    TRAVEL_SPEED_RAD_S,
+    ArmContext,
+    object_geometry,
+    same_thing,
+)
 from point_and_pick.skills.base import SkillResult
 from point_and_pick.skills.look import pan_to_face
 from point_and_pick.station_frames import PosedFrame
@@ -259,7 +264,7 @@ async def sweep(ctx: ArmContext) -> Survey | SkillResult:
         joints = with_turn(kinematics, survey, turn)
         if joints is None:
             continue
-        failed = await ctx.move(joints)
+        failed = await ctx.move(joints, max_speed_rad_s=TRAVEL_SPEED_RAD_S)
         if failed is not None:
             return failed
         views.append((turn, joints, await ctx.wrist_frame()))
@@ -278,7 +283,7 @@ async def sweep(ctx: ArmContext) -> Survey | SkillResult:
     # End facing straight ahead, ready for the next request.
     straight = with_turn(kinematics, survey, 0.0)
     if straight is not None:
-        failed = await ctx.move(straight)
+        failed = await ctx.move(straight, max_speed_rad_s=TRAVEL_SPEED_RAD_S)
         if failed is not None:
             return failed
     ctx.workspace = result

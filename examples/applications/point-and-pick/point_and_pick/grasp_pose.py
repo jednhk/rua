@@ -65,7 +65,9 @@ and this flag swaps the jaws back for grasps."""
 PAN_AXIS_XY_M = np.array([0.0388, 0.0])
 """Where the shoulder-pan axis meets the table, robot frame (from the model)."""
 TILTS_DEG: dict[GraspKind, tuple[int, ...]] = {
-    "top": (0, 10, 20, 30, 40),
+    # Up to 60 deg: a tape roll ~39 cm out from the pan axis had no top
+    # grasp at 40 deg or less; the most vertical reachable tilt still wins.
+    "top": (0, 10, 20, 30, 40, 50, 55, 60),
     "side": (90, 80, 70, 60, 50),
 }
 """Approach tilts from straight down to try, best first."""
@@ -100,6 +102,8 @@ TRANSIT_UP_M = 0.08
 PRE_GRASP_M = 0.08
 STEP_M = 0.02
 LIFT_M = 0.06
+PREVIEW_BATCH = 100
+"""Poses per preview request."""
 EXACT_WITHIN_M = 0.045
 """Approach points closer than this to the grip pose must be solved exactly;
 the pre-grasp point may be a little off."""
@@ -245,6 +249,7 @@ async def plan_grasp(
     rim_wall_m: float | None = None,
     *,
     object_height_m: float | None = None,
+    force_centred: bool = False,
 ) -> GraspPlan | str:
     """The best grasp plan for an object centred at `object_m` (its height is
     where the fingers close), or why there is none. `fixed_jaw`: which side of
@@ -261,11 +266,16 @@ async def plan_grasp(
     outer_radius_m = half_width_m
     if rim_wall_m is not None:
         half_width_m = rim_wall_m / 2
+    # force_centred: gripping a part of something (a tape roll's side wall)
+    # that can't tip on its own, sized to the part.
     strategy: GraspStrategy = (
         "centred"
-        if rim_wall_m is None
-        and object_height_m is not None
-        and 0 < object_height_m < SHORT_HEIGHT_WIDTH_RATIO * 2 * half_width_m
+        if force_centred
+        or (
+            rim_wall_m is None
+            and object_height_m is not None
+            and 0 < object_height_m < SHORT_HEIGHT_WIDTH_RATIO * 2 * half_width_m
+        )
         else "offset_and_press"
     )
     behind_tips_m = half_width_m if kind == "side" else 0.0
@@ -287,15 +297,19 @@ async def plan_grasp(
     # gripper, by the table, on the real arm).
     preferred = (-1.0, 1.0) if JAWS_FLIPPED else FIXED_JAW_SIDES
     sides = {None: preferred, "left": (1.0,), "right": (-1.0,)}[fixed_jaw]
+    # Every tilt and jaw side's poses go to the station in one batch (one
+    # request per combination made re-planning slow); the first combination,
+    # in order of preference, whose poses all solve is the plan.
+    depth = (
+        max(SIDE_DEPTH_FRACTION * half_width_m, SIDE_DEPTH_MIN_M)
+        if kind == "side"
+        else 0.0
+    )
+    combos = []
     for tilt, side in product(TILTS_DEG[kind], sides):
         # The grip point's own heading sets the sideways direction, which sets
         # the grip point: a few rounds settle it.
         grip_m = object_m
-        depth = (
-            max(SIDE_DEPTH_FRACTION * half_width_m, SIDE_DEPTH_MIN_M)
-            if kind == "side"
-            else 0.0
-        )
         for _ in range(3):
             grip_m = (
                 object_m
@@ -317,31 +331,40 @@ async def plan_grasp(
             [0.0, 0.0, LIFT_M]
         )
         poses = [*points, *([] if press_point is None else [press_point]), lift_point]
-        answers = await _solve(
-            station,
-            arm,
-            [(point, tool_rotation(point, tilt, side)) for point in poses],
-            exact=[
-                float(np.linalg.norm(point - grip_m)) <= EXACT_WITHIN_M
-                for point in poses
-            ],
-        )
-        if any(answer is None for answer in answers):
-            continue
-        joints = [answer for answer in answers if answer is not None]
         # Turn the wrist higher up if the arm reaches there; else at the
         # pre-grasp pose (straight down, 17 cm up is out of reach).
         transit_point = points[0] + np.array([0.0, 0.0, TRANSIT_UP_M])
         retreat_point = lift_point - approach * PRE_GRASP_M
-        transit, retreat = await _solve(
-            station,
-            arm,
-            [
-                (transit_point, tool_rotation(transit_point, tilt, side)),
-                (retreat_point, tool_rotation(retreat_point, tilt, side)),
-            ],
-            [False, False],
+        combos.append(
+            (
+                tilt,
+                side,
+                grip_m,
+                points,
+                press_point,
+                poses,
+                transit_point,
+                retreat_point,
+            )
         )
+    requests: list[tuple[np.ndarray, np.ndarray]] = []
+    exact: list[bool] = []
+    for tilt, side, grip_m, _, _, poses, transit_point, retreat_point in combos:
+        for point in [*poses, transit_point, retreat_point]:
+            requests.append((point, tool_rotation(point, tilt, side)))
+        exact += [
+            float(np.linalg.norm(point - grip_m)) <= EXACT_WITHIN_M for point in poses
+        ]
+        exact += [False, False]
+    answers = await _solve(station, arm, requests, exact)
+    start = 0
+    for tilt, side, grip_m, points, press_point, poses, _, _ in combos:
+        block = answers[start : start + len(poses) + 2]
+        start += len(poses) + 2
+        main, (transit, retreat) = block[: len(poses)], block[len(poses) :]
+        if any(answer is None for answer in main):
+            continue
+        joints = [answer for answer in main if answer is not None]
         return GraspPlan(
             kind=kind,
             strategy=strategy,
@@ -409,10 +432,12 @@ async def _solve(
         )
         for candidate_id, (position, rotation) in zip(ids, poses, strict=True)
     ]
-    results = {
-        result.id: result
-        for result in (await station.arm(arm).preview_poses(candidates)).results
-    }
+    results = {}
+    for begin in range(0, len(candidates), PREVIEW_BATCH):
+        answer = await station.arm(arm).preview_poses(
+            candidates[begin : begin + PREVIEW_BATCH]
+        )
+        results.update({result.id: result for result in answer.results})
     solutions: list[list[float] | None] = []
     for candidate_id, strict in zip(ids, exact, strict=True):
         result = results[candidate_id]
