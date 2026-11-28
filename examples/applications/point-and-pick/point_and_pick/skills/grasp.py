@@ -8,15 +8,19 @@ plans and executes the grasp approach with immutable
 settings. Explicit dry-run calls remain available to Python SOP helpers.
 
 The real run:
-  1. hover above the object and check it is where the plan expected;
-  2. refine its position from this closer view (at most REFINE_LIMIT_M from the
-     plan's, or stop) and plan the grasp again from it;
-  3. open the gripper and go to the pre-grasp pose, 8 cm back along the approach;
-  4. check with the wrist camera that it is centred sideways, and correct once;
-  5. move in along the approach in 2 cm steps;
-  6. close; the gripper must stop on something (not close fully);
-  7. lift 6 cm; the gripper must still be held open by the object, and on
-     camera the object must have moved with the gripper.
+  1. plan the grasp from the dry run's position (no hover stop: the
+     pre-grasp view is closer and does all the checking);
+  2. open the gripper only as wide as needed (checked), go above the
+     pre-grasp pose at travel speed, then down to it, 8 cm back along the
+     approach;
+  3. from there, with the wrist camera: step forward while the object runs off
+     the far edge of the view, then correct sideways and forward (refusing
+     more than PRE_GRASP_REFINE_LIMIT_M: probably the wrong thing);
+  4. move in along the approach in 2 cm steps;
+  5. close (centred on short objects; fixed jaw pressed on first for tall
+     ones); the gripper must stop on something (not close fully);
+  6. lift 6 cm; the gripper must still be held open by the object, and on
+     camera the object must not have shrunk away.
 
 Every move is capped at 0.5 rad/s and checked; a trip, fault or interruption
 halts. After a miss it opens and backs out to the pre-grasp pose.
@@ -39,7 +43,6 @@ from point_and_pick.grasp_pose import (
     plan_grasp,
     sideways_unit,
 )
-from point_and_pick.look_pose import plan_look_pose
 from point_and_pick.silhouette import object_mask, span_on_row
 from point_and_pick.skills.arm import (
     CONTACT_SPEED_RAD_S,
@@ -53,7 +56,6 @@ from point_and_pick.skills.arm import (
     same_thing,
 )
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
-from point_and_pick.skills.motion import VIEW_MATCH_FRACTION
 from point_and_pick.station_frames import PosedFrame
 
 REFINE_LIMIT_M = 0.04
@@ -239,17 +241,6 @@ class _GraspSkill(Skill[GraspInput]):
         grip_z = self._grip_height(args, found)
         if isinstance(grip_z, str):
             return SkillResult.error(grip_z, located=found.summary())
-        look = await plan_look_pose(
-            ctx.station,
-            ctx.arm,
-            await ctx.kinematics(),
-            ctx.calibration,
-            found.best_point_m,
-        )
-        if look is None:
-            return SkillResult.error(
-                "no reachable hover pose sees it", located=found.summary()
-            )
         grip = _with_height(found.best_point_m, grip_z)
         half_width = _planning_half_width(found.width_m)
         grasp = await plan_grasp(
@@ -270,15 +261,7 @@ class _GraspSkill(Skill[GraspInput]):
                 located=found.summary(),
                 hint=f"try {other} if it suits the object, or decline",
             )
-        steps: list[dict[str, object]] = [
-            {
-                "step": 0,
-                "action": "hover above it and look; refine its position",
-                "tool_mm": [round(v * 1000) for v in look.tool_position_m],
-                "pose": look.description,
-            },
-            *grasp.table(),
-        ]
+        steps: list[dict[str, object]] = list(grasp.table())
         for step in steps:
             step["speed_rad_s"] = CONTACT_SPEED_RAD_S
         plan_id = ctx.plans.add(
@@ -288,8 +271,6 @@ class _GraspSkill(Skill[GraspInput]):
                 joints,
                 time.time(),
                 {
-                    "hover_joints": look.joints,
-                    "expected_pixel": look.target_pixel,
                     "label": found.label,
                     "grip": grip.tolist(),
                     "half_width": half_width,
@@ -338,19 +319,34 @@ class _GraspSkill(Skill[GraspInput]):
         if failed is not None:
             return _stage(failed, "planned")
 
-        # 1-2. Hover, check the view, refine the position, plan again.
-        grasp = await self._hover_and_replan(args, plan.payload, half_width)
-        if isinstance(grasp, SkillResult):
-            return grasp
+        # 1. Plan from the dry run's position (no hover stop: the pre-grasp
+        # view below is closer and corrects sideways and forward, and it
+        # refuses large mismatches; a separate hover look doubled the work).
+        grasp = await plan_grasp(
+            ctx.station,
+            ctx.arm,
+            self.kind,
+            np.array(plan.payload["grip"], dtype=float),  # type: ignore[arg-type]
+            half_width,
+            args.fixed_jaw,
+            _rim_wall(args),
+            object_height_m=cast(float | None, plan.payload["object_height_m"]),
+            force_centred=args.part is not None,
+        )
+        if isinstance(grasp, str):
+            return SkillResult.error(grasp, stage_reached="planned")
+        self._note(f"planned {grasp.description}")
 
-        # 3. Open (only as far as needed), go to the pre-grasp pose.
+        # 2. Open (only as far as needed), go above the pre-grasp pose (high:
+        # travel speed), then down to it.
         failed = await _gripper(ctx, grasp.opening)
         if failed is not None:
-            return _stage(failed, "hover_verified")
-        for pose in (grasp.transit, grasp.path[0]):
-            failed = await ctx.move(pose)
-            if failed is not None:
-                return _stage(failed, "hover_verified")
+            return _stage(failed, "planned")
+        failed = await ctx.travel(grasp.transit)
+        if failed is None:
+            failed = await ctx.move(grasp.path[0])
+        if failed is not None:
+            return _stage(failed, "planned")
 
         # 4. From straight above-ish and close: centre sideways and measure the
         # width again, then plan once more if either is off.
@@ -394,71 +390,6 @@ class _GraspSkill(Skill[GraspInput]):
             },
             cameras={"wrist": frame.jpeg},
         )
-
-    async def _hover_and_replan(
-        self, args: GraspInput, payload: dict[str, object], half_width: float
-    ) -> GraspPlan | SkillResult:
-        """Hover, check the view matches the plan, refine the object's position
-        from the closer view and plan the grasp again from it."""
-        ctx = self._ctx
-        label = str(payload["label"])
-        planned = np.array(payload["grip"], dtype=float)  # type: ignore[arg-type]
-        object_height = cast(float | None, payload["object_height_m"])
-        failed = await ctx.travel(cast(list[float], payload["hover_joints"]))
-        if failed is not None:
-            return _stage(failed, "planned")
-        # No scene camera here: the hovering arm hides the object from it (it
-        # boxed something else by the base) and it cost two vision calls.
-        found = await locate(ctx, Target(label=label), rebox=True)
-        if isinstance(found, str):
-            return SkillResult.error(
-                f"after hovering, it isn't in view: {found}",
-                stage_reached="hover",
-                hint="make a new dry run from here",
-            )
-        mismatch = _view_mismatch(found, cast(list[float], payload["expected_pixel"]))
-        if mismatch is not None:
-            return mismatch
-        grip = planned
-        if not found.cut_off:
-            if found.best_height_m is not None:
-                object_height = found.best_height_m
-            # The closer view also gives a better height, unless the agent chose.
-            height = planned[2]
-            if args.grip_height_mm is None and found.best_height_m is not None:
-                closer = self._grip_height(args, found)
-                height = closer if isinstance(closer, float) else height
-            refined = _with_height(_hover_estimate(found, planned), height)
-            if np.linalg.norm(refined - planned) > REFINE_LIMIT_M:
-                return SkillResult.error(
-                    "from closer up it is "
-                    f"{np.linalg.norm(refined - planned) * 1000:.0f} mm from where "
-                    "the plan put it",
-                    stage_reached="hover_verified",
-                    located=found.summary(),
-                    hint="make a new dry run from here",
-                )
-            grip = refined
-        grasp = await plan_grasp(
-            ctx.station,
-            ctx.arm,
-            self.kind,
-            grip,
-            half_width,
-            args.fixed_jaw,
-            _rim_wall(args),
-            object_height_m=object_height,
-            force_centred=args.part is not None,
-        )
-        if isinstance(grasp, str):
-            return SkillResult.error(grasp, stage_reached="hover_verified")
-        self._note(f"hover: object at {_mm(grip)}, planned {grasp.description}")
-        if _largest_jump(grasp.path) > JUMP_LIMIT_RAD:
-            return SkillResult.error(
-                "the approach would swing the wrist (the solver changed branch)",
-                stage_reached="hover_verified",
-            )
-        return grasp
 
     async def _move_in(self, grasp: GraspPlan) -> SkillResult | None:
         """Along the approach to the grip pose; on stopping short, back out."""
@@ -868,27 +799,6 @@ def _stage(failed: SkillResult, stage: str) -> SkillResult:
     )
 
 
-def _view_mismatch(found: Located, expected_pixel: list[float]) -> SkillResult | None:
-    x1, y1, x2, y2 = found.box_px
-    offset = np.hypot(
-        *(np.array([(x1 + x2) / 2, (y1 + y2) / 2]) - np.array(expected_pixel))
-    )
-    height, width = found.frame.image_bgr.shape[:2]
-    if offset <= VIEW_MATCH_FRACTION * np.hypot(width, height):
-        return None
-    return SkillResult(
-        {
-            "error": "the view doesn't match the plan",
-            "stage_reached": "hover",
-            "offset_px": round(float(offset)),
-            "located": found.summary(),
-            "hint": "make a new dry run from here",
-        },
-        is_error=True,
-        cameras={"wrist": found.frame.jpeg},
-    )
-
-
 def _with_height(point: np.ndarray, height: float) -> np.ndarray:
     return np.array([point[0], point[1], height])
 
@@ -961,35 +871,6 @@ def _silhouette_offset_and_width(
     point = np.array(grip_px, dtype=float)
     point[axis] = (low + high) / 2
     return float(point @ along), (high - low) * abs(float(along[axis]))
-
-
-def _hover_estimate(found: Located, planned: np.ndarray) -> np.ndarray:
-    """Where the object stands, from the plan and the hover view together.
-
-    If the wrist and scene cameras agree, average their mean with the plan:
-    either can be ~10 mm off. If not, one of them is probably wrong, so take
-    the median of the plan, the wrist camera's and the scene camera's
-    estimates: averaging let one bad reading through (with the arm hovering
-    over a bottle the scene camera put it 41 mm short, and the pick closed on
-    its near edge and knocked it over)."""
-    plan = _with_height(planned, 0.0)
-    best = found.best_point_m
-    if found.both_views_agree and best is not None:
-        return (best + plan) / 2
-    # The arm hovering over the object often hides it from the scene camera,
-    # which then boxes something else (on the real arm: a point by the base,
-    # its ray 109 mm from the wrist's); the median then let the wrist's
-    # close-up, short on tall objects, decide, and the pick stopped 46 mm off.
-    scene = found.scene_point_m
-    if (
-        scene is not None
-        and float(np.linalg.norm(scene[:2] - plan[:2])) > REFINE_LIMIT_M
-    ):
-        scene = None
-    estimates = [point for point in (found.table_point_m, scene) if point is not None]
-    if len(estimates) < 2:
-        return (estimates[0] + plan) / 2 if estimates else plan
-    return np.median(np.array([plan, *estimates]), axis=0)
 
 
 REUSE_SIGHTING_S = 30.0
