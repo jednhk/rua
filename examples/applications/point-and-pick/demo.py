@@ -508,45 +508,63 @@ class Demo:
 
     # ---- side pick (tall objects)
 
-    def side_candidates(self, obj: Obj):
-        """Side / angled approaches toward the object, closing line horizontal. Yields
-        (tilt, orientation, moving-jaw direction) for both jaw orientations, flattest first.
-        Tool Z = approach, tool X = closing line, the moving jaw along +X (from the taught grip)."""
-        az = math.atan2(obj.xy[1], obj.xy[0] - fp.PAN_AXIS_X)
-        radial = np.array([math.cos(az), math.sin(az), 0.0])
-        left = np.array([-math.sin(az), math.cos(az), 0.0])
-        for tilt in SIDE_TILTS_DEG:
-            t = math.radians(tilt)
-            z_axis = math.cos(t) * radial + math.sin(t) * np.array([0.0, 0.0, -1.0])
-            for x_axis in (left, -left):
-                y_axis = np.cross(z_axis, x_axis)
-                quat = Rotation.from_matrix(np.column_stack([x_axis, y_axis, z_axis])).as_quat()
-                yield tilt, QuaternionOrientation(quaternion=[float(v) for v in quat]), x_axis, z_axis
+    async def side_plan(self, obj: Obj):
+        """Find a reachable side / angled approach.
 
-    async def side_pick(self, obj: Obj) -> bool:
-        """Grab a tall object from the side (angled down as far as needed to reach), closing on it
-        at about half its height. Returns False (nothing moved) if no approach is reachable."""
+        A 5-joint arm can only point its jaws along a line through the shoulder-pan axis, so the
+        orientation is solved AT the grasp point (an orientation solved at the object's centre is
+        unreachable 5 cm to the side, where the fixed jaw must go). Each candidate is given to
+        the station as approach direction + jaw yaw (its yaw convention shifts with tilt; hand-built
+        rotations missed by 40-100 mm); the closing line (tool X, moving jaw on +X from the taught
+        grip) is read back from the solved pose. Returns (tilt, orientation, grasp, pre) or None."""
         half = obj.width_mm / 2000
         grip_z = float(np.clip(min(0.5 * obj.height_mm, obj.height_mm - 15) / 1000, 0.025, 0.12)) - TABLE_OFFSET
         centre = np.array([obj.xy[0], obj.xy[1], grip_z])
-        chosen = None
-        for tilt, orient, x_axis, z_axis in self.side_candidates(obj):
-            # tool point (fingertips, at the fixed jaw) beside the object, opposite the moving jaw,
-            # just past its centre along the approach; pre-grasp backed off along the approach
-            grasp = centre - x_axis * (half + 0.005) + z_axis * 0.01
-            pre = grasp - z_axis * (half + SIDE_STANDOFF_M)
-            ok = True
-            for point in (pre, grasp):
-                pose = fp.ik_pose(await self.station.arm(self.arm).preview_pose([float(v) for v in point], orient), 0.010)
-                ok = ok and pose is not None
-            if ok:
-                chosen = (tilt, orient, grasp, pre)
-                break
-        if chosen is None:
+        arm = self.station.arm(self.arm)
+
+        def approach_at(point, tilt):
+            az = math.atan2(point[1], point[0] - fp.PAN_AXIS_X)
+            t = math.radians(tilt)
+            return az, ApproachDirection([math.cos(t) * math.cos(az), math.cos(t) * math.sin(az), -math.sin(t)])
+
+        async def solve(point, tilt, yaw_deg):
+            az, approach = approach_at(point, tilt)
+            pose = fp.ik_pose(await arm.preview_pose([float(v) for v in point],
+                              GraspOrientation(approach=approach, jaw_yaw_radians=az + math.radians(yaw_deg))), 0.010)
+            if pose is None:
+                return None
+            rot = Rotation.from_quat(pose.quaternion).as_matrix()
+            return pose, rot[:, 0], rot[:, 2]
+
+        for tilt in SIDE_TILTS_DEG:
+            for yaw_deg in (90, 75, 105, 60, 120, -90, -75, -105, -60, -120):
+                first = await solve(centre, tilt, yaw_deg)  # which way the closing line points
+                if first is None or abs(first[1][2]) > 0.3:
+                    continue
+                x0 = first[1]
+                grasp = centre - x0 * (half + 0.005)  # fixed jaw beside the object, opposite the moving jaw
+                grasp[2] = grip_z
+                again = await solve(grasp, tilt, yaw_deg)  # re-solve where the tool actually goes
+                if again is None or abs(again[1][2]) > 0.3 or float(np.dot(again[1], x0)) < 0.8:
+                    continue
+                pose, x_axis, z_axis = again
+                grasp = grasp + z_axis * 0.01  # fingertips just past the centre line
+                pre = grasp - z_axis * (half + SIDE_STANDOFF_M)
+                orient = QuaternionOrientation(quaternion=[float(v) for v in pose.quaternion])
+                if all([fp.ik_pose(await arm.preview_pose([float(v) for v in pt], orient), 0.010) is not None
+                        for pt in (pre, grasp)]):
+                    return tilt, orient, grasp, pre
+        return None
+
+    async def side_pick(self, obj: Obj) -> bool:
+        """Grab a tall object from the side (angled down only as far as needed to reach), closing on
+        it at about half its height. Returns False (nothing moved) if no approach is reachable."""
+        plan = await self.side_plan(obj)
+        if plan is None:
             log(f"side pick: no reachable approach for the {obj.name}; trying from the top")
             return False
-        tilt, orient, grasp, pre = chosen
-        log(f"side pick: {tilt} deg below horizontal, gripping {(grip_z + TABLE_OFFSET) * 1000:.0f} mm up "
+        tilt, orient, grasp, pre = plan
+        log(f"side pick: {tilt} deg below horizontal, gripping {(grasp[2] + TABLE_OFFSET) * 1000:.0f} mm up "
             f"(object ~{obj.height_mm:.0f} mm tall)")
         await self.lease.arm(self.arm).set_gripper(SIDE_OPEN, max_joint_speed=fp.GRIPPER_FAST)
         await fp.move(self.lease, self.arm, [float(pre[0]), float(pre[1]), float(pre[2]) + 0.04], orient, fp.FAST)
@@ -703,23 +721,7 @@ class Demo:
                 palm, source = await self.find_hand(image)
                 if palm is None:
                     steady = []
-                    # The held object can block the wrist view: let the iPhone (front view) confirm a
-                    # steady hand, and drop at the fixed drop zone in front of the robot.
-                    phone_palm = self.phone_hand()
-                    if phone_palm is not None and now - last_wrist_hand > WRIST_HAND_GRACE_S:
-                        if not announced:
-                            log(f"wrist view blocked; the iPhone sees your hand: hold it at the drop spot "
-                                f"({DROP_ZONE[0] * 100:.0f} cm in front, centred)")
-                            announced = True
-                        phone_steady = [(t, q) for t, q in phone_steady if now - t <= 0.6] + [(now, np.array(phone_palm))]
-                        if len(phone_steady) >= 4 and now - phone_steady[0][0] >= 0.5 and \
-                                max(np.linalg.norm(q - phone_palm) for _, q in phone_steady) < 25:
-                            drop_xy = np.array(DROP_ZONE)
-                            break
-                    else:
-                        phone_steady = []
-                    fp.publish_view(image, status=f"WAITING FOR YOUR HAND (holding {obj.name})"
-                                    + (" - iPhone sees it" if phone_palm is not None else ""))
+                    fp.publish_view(image, status=f"WAITING FOR YOUR HAND (holding {obj.name})")
                     continue
                 last_wrist_hand = now
                 point = fp.table_point(self.calibration, state, palm, HAND_PLANE_Z)
@@ -1023,6 +1025,9 @@ async def main() -> None:
                     demo.phone = None
             demo.has_scene_camera = False
             demo.load_phone_calibration()
+            if demo.phone is not None and demo.phone_h is None:
+                log("iPhone not calibrated yet: put the ChArUco board on the table and type 'calibrate' "
+                    "(until then the hand-over uses the wrist camera only)")
             log(f"cameras: wrist{' + iPhone' if demo.has_scene_camera else ' (iPhone not joined yet: scan the QR code)'}")
             preview = await station.arm(arm).preview_pose(list(OBSERVE), fp.track_orientation(*OBSERVE[:2]))
             demo._observe_quat = preview.outcome.pose.quaternion
