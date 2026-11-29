@@ -873,11 +873,12 @@ def _words(text: str) -> set[str]:
 def same_thing(seen: str, asked: str) -> bool:
     """The vision model's label and the asked-for description name the same
     thing: equal, or sharing two words that aren't filler ("red tape roll"
-    and "red tape roll on the checkerboard paper"). Different colours are
+    and "red tape roll on the checkerboard paper"); a one-word request needs
+    only that word ("fox" and "orange fox plush"). Different colours are
     different objects: the vision model once boxed a white roll for a red one."""
     if seen.strip().lower() == asked.strip().lower():
         return True
     a, b = _words(seen), _words(asked)
     if (a & _COLOURS) and (b & _COLOURS) and not (a & b & _COLOURS):
         return False
-    return len(a & b) >= 2
+    return bool(b) and len(a & b) >= min(2, len(b))
