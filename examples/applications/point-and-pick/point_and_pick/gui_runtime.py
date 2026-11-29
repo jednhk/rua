@@ -434,6 +434,7 @@ class GuiController:
 
         self._logs: deque[LogEntry] = deque(maxlen=MAX_LOG_ENTRIES)
         self._log_seq = 0
+        self.client_seen: bool = False
         self._subscribers: set[asyncio.Queue[dict[str, object]]] = set()
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._job: asyncio.Task[None] | None = None
@@ -520,8 +521,9 @@ class GuiController:
             ],
         }
 
-    def recent_logs(self) -> list[dict[str, object]]:
-        return [entry.to_dict() for entry in self._logs]
+    def recent_logs(self, after_id: int = 0) -> list[dict[str, object]]:
+        self.client_seen = True
+        return [entry.to_dict() for entry in self._logs if entry.id > after_id]
 
     def latest_jpeg(self, camera: str) -> bytes | None:
         self._viewer_seen_at[camera] = time.monotonic()

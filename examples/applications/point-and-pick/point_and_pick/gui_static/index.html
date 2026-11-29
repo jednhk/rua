@@ -1034,6 +1034,10 @@
 
       async function pump() {
         while (gen === cameraGeneration && document.body.contains(target)) {
+          if (document.hidden) {
+            await new Promise(r => setTimeout(r, 400));
+            continue;
+          }
           const started = performance.now();
           try {
             const res = await fetch(`/api/camera/${encodeURIComponent(name)}.jpg?t=${Date.now()}`, {
@@ -1118,28 +1122,36 @@
         .replace(/"/g, '&quot;');
     }
 
-    function connectEvents() {
-      const es = new EventSource('/api/events');
-      es.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'init') {
-          appState = msg.state;
-          allLogs = msg.logs || [];
-          renderState();
-          renderLogs();
-        } else if (msg.type === 'state') {
-          appState = msg.state;
-          renderState();
-        } else if (msg.type === 'log') {
-          allLogs.push(msg.entry);
-          if (allLogs.length > 400) allLogs.shift();
-          renderLogs();
+    let lastServerLogId = 0;
+
+    async function pollStateLoop() {
+      while (true) {
+        if (!document.hidden) {
+          try {
+            const res = await fetch(`/api/poll?after=${lastServerLogId}`, { cache: 'no-store' });
+            if (res.ok) {
+              const msg = await res.json();
+              appState = msg.state;
+              if (Array.isArray(msg.logs) && msg.logs.length) {
+                for (const entry of msg.logs) {
+                  if (typeof entry.id === 'number' && entry.id > lastServerLogId) {
+                    lastServerLogId = entry.id;
+                  }
+                  allLogs.push(entry);
+                }
+                if (allLogs.length > 400) allLogs = allLogs.slice(-400);
+                renderLogs();
+              } else if (lastServerLogId > 0 && msg.state && msg.state.phase === 'disconnected' && (!msg.logs || !msg.logs.length)) {
+                // Server restarted and reset log sequence; resync on next poll.
+              }
+              renderState();
+            }
+          } catch (_) {
+            lastServerLogId = 0;
+          }
         }
-      };
-      es.onerror = () => {
-        es.close();
-        setTimeout(connectEvents, 1500);
-      };
+        await new Promise(r => setTimeout(r, document.hidden ? 1000 : 300));
+      }
     }
 
     document.getElementById('prompt-input').addEventListener('keydown', (e) => {
@@ -1156,7 +1168,7 @@
       }
     });
 
-    connectEvents();
+    pollStateLoop();
   </script>
 </body>
 </html>

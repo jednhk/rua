@@ -129,12 +129,12 @@ async def _serve(
     await server.start()
     print(f"Point and Pick GUI running at {server.url}", flush=True)
     print("Press Ctrl+C here to stop safely.", flush=True)
-    if open_browser:
-        with contextlib.suppress(Exception):
-            webbrowser.open(server.url)
 
     startup_task = asyncio.create_task(
         _bootstrap(controller, mode=mode, headless=headless, phone=phone)
+    )
+    browser_task = asyncio.create_task(
+        _open_browser_if_needed(controller, server.url, enabled=open_browser)
     )
 
     stop_event = asyncio.Event()
@@ -146,9 +146,10 @@ async def _serve(
     try:
         await stop_event.wait()
     finally:
-        startup_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await startup_task
+        for task in (startup_task, browser_task):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         print("\nShutting down Point and Pick GUI...", flush=True)
         await controller.shutdown()
         await server.close()
@@ -156,6 +157,19 @@ async def _serve(
             "Stopped cleanly. If using a real arm, torque was left on to support it.",
             flush=True,
         )
+
+
+async def _open_browser_if_needed(
+    controller: GuiController, url: str, *, enabled: bool
+) -> None:
+    if not enabled:
+        return
+    await asyncio.sleep(1.2)
+    if controller.client_seen:
+        print(f"Existing browser tab reconnected to {url}", flush=True)
+        return
+    with contextlib.suppress(Exception):
+        webbrowser.open(url)
 
 
 async def _bootstrap(

@@ -9,15 +9,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from point_and_pick.gui_runtime import GuiController, ModeKind
 
 STATIC_DIR = Path(__file__).resolve().parent / "gui_static"
 MAX_HEADER_BYTES = 16_384
 MAX_BODY_BYTES = 262_144
-MJPEG_BOUNDARY = b"pointandpickframe"
-SSE_KEEPALIVE_S = 15.0
 
 
 @dataclass(frozen=True)
@@ -87,39 +85,43 @@ class GuiServer:
                 await writer.wait_closed()
 
     async def _dispatch(self, req: HttpRequest, writer: asyncio.StreamWriter) -> None:
-        path = urlsplit(req.path).path
+        split = urlsplit(req.path)
         if req.method == "GET":
-            await self._handle_get(path, writer)
+            await self._handle_get(split.path, split.query, writer)
             return
         if req.method == "POST":
-            await self._handle_post(path, req.body, writer)
+            await self._handle_post(split.path, req.body, writer)
             return
         await _send_json(writer, 405, {"ok": False, "error": "Method not allowed"})
 
-    async def _handle_get(self, path: str, writer: asyncio.StreamWriter) -> None:
+    async def _handle_get(
+        self, path: str, query: str, writer: asyncio.StreamWriter
+    ) -> None:
         if path in ("/", "/index.html"):
             html = (STATIC_DIR / "index.html").read_bytes()
             await _send_bytes(writer, 200, "text/html; charset=utf-8", html)
             return
-        if path == "/api/state":
+        if path in ("/api/state", "/api/poll"):
+            params = parse_qs(query)
+            after_raw = params.get("after", ["0"])[0]
+            after_id = int(after_raw) if after_raw.isdigit() else 0
             await _send_json(
                 writer,
                 200,
                 {
                     "state": self.controller.snapshot(),
-                    "logs": self.controller.recent_logs(),
+                    "logs": self.controller.recent_logs(after_id),
                 },
             )
             return
         if path == "/api/events":
             await self._stream_sse(writer)
             return
-        if path.startswith("/api/camera/") and path.endswith(".mjpeg"):
-            camera = unquote(path[len("/api/camera/") : -len(".mjpeg")])
-            await self._stream_mjpeg(writer, camera)
-            return
-        if path.startswith("/api/camera/") and path.endswith(".jpg"):
-            camera = unquote(path[len("/api/camera/") : -len(".jpg")])
+        if path.startswith("/api/camera/") and (
+            path.endswith(".jpg") or path.endswith(".mjpeg")
+        ):
+            suffix = ".mjpeg" if path.endswith(".mjpeg") else ".jpg"
+            camera = unquote(path[len("/api/camera/") : -len(suffix)])
             jpeg = self.controller.latest_jpeg(camera)
             if jpeg is None:
                 await _send_json(writer, 404, {"ok": False, "error": "No frame yet"})
@@ -196,70 +198,26 @@ class GuiServer:
         self._launch_task = asyncio.create_task(_runner())
 
     async def _stream_sse(self, writer: asyncio.StreamWriter) -> None:
-        self._active_streams.add(writer)
+        # WHY: Browsers cap HTTP/1.1 to 6 connections per origin. Returning one
+        # init frame and closing immediately prevents stale background tabs from
+        # holding persistent sockets and starving camera/stop requests.
+        init_body = _sse_chunk(
+            {
+                "type": "init",
+                "state": self.controller.snapshot(),
+                "logs": self.controller.recent_logs(),
+            }
+        )
         header = (
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream\r\n"
+            f"Content-Length: {len(init_body)}\r\n"
             "Cache-Control: no-cache\r\n"
-            "Connection: keep-alive\r\n\r\n"
+            "Connection: close\r\n\r\n"
         )
         writer.write(header.encode("ascii"))
-        init_event = {
-            "type": "init",
-            "state": self.controller.snapshot(),
-            "logs": self.controller.recent_logs(),
-        }
-        writer.write(_sse_chunk(init_event))
+        writer.write(init_body)
         await writer.drain()
-
-        queue = self.controller.subscribe()
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_S)
-                    writer.write(_sse_chunk(event))
-                except TimeoutError:
-                    writer.write(b": keepalive\n\n")
-                await writer.drain()
-        finally:
-            self.controller.unsubscribe(queue)
-
-    async def _stream_mjpeg(self, writer: asyncio.StreamWriter, camera: str) -> None:
-        self._active_streams.add(writer)
-        self.controller.add_stream_viewer(camera)
-        try:
-            header = (
-                "HTTP/1.1 200 OK\r\n"
-                f"Content-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY.decode()}\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Connection: close\r\n\r\n"
-                f"--{MJPEG_BOUNDARY.decode()}\r\n"
-            )
-            writer.write(header.encode("ascii"))
-            await writer.drain()
-            last_sent: bytes | None = None
-            while True:
-                jpeg = self.controller.latest_jpeg(camera)
-                if jpeg is None or jpeg is last_sent:
-                    jpeg = await self.controller.wait_next_frame(camera, timeout=1.0)
-                if jpeg is None:
-                    continue
-                last_sent = jpeg
-                # WHY: Browsers buffer a multipart frame until the closing boundary arrives.
-                part = (
-                    b"Content-Type: image/jpeg\r\nContent-Length: "
-                    + str(len(jpeg)).encode("ascii")
-                    + b"\r\n\r\n"
-                    + jpeg
-                    + b"\r\n--"
-                    + MJPEG_BOUNDARY
-                    + b"\r\n"
-                )
-                writer.write(part)
-                await writer.drain()
-                await asyncio.sleep(0.03)
-        finally:
-            self.controller.remove_stream_viewer(camera)
 
 
 async def _read_request(reader: asyncio.StreamReader) -> HttpRequest | None:
