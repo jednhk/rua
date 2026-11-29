@@ -31,11 +31,17 @@ from point_and_pick.grasp_pose import (
     _solve,
     tool_rotation,
 )
-from point_and_pick.skills.arm import CONTACT_SPEED_RAD_S, ArmContext, Target
+from point_and_pick.skills.arm import (
+    CONTACT_SPEED_RAD_S,
+    ArmContext,
+    Target,
+    _cast,
+)
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
 from point_and_pick.skills.grasp import HELD_MIN_OPENING, _gripper, _measured_opening
 from point_and_pick.skills.survey import find_located
-from point_and_pick.workspace import go_high
+from point_and_pick.station_frames import PosedFrame
+from point_and_pick.workspace import go_high, go_observe
 
 DROP_ABOVE_M = 0.08
 """Start straight down from this far above the release point."""
@@ -43,9 +49,33 @@ RELEASE_OPENING = 0.7
 DEFAULT_DROP_HEIGHT_MM = 40
 
 
+TABLE_WORDS = frozenset({"table", "platform", "ground", "floor", "desk", "surface"})
+"""A target naming one of these means the table itself: Luna can't box it (it
+is the background), so the spot is where the middle of the wrist camera's view
+meets the table at the observe pose."""
+FILLER_WORDS = frozenset({"the", "a", "top", "of", "on", "free", "spot", "empty"})
+
+
+def is_table(label: str) -> bool:
+    words = set(label.lower().replace("-", " ").split()) - FILLER_WORDS
+    return bool(words) and words <= TABLE_WORDS
+
+
 class DropInput(SkillInput):
     target: Target = Field(
-        description="Where to put it: something the wrist camera can see."
+        description=(
+            'Where to put it: something the wrist camera can see, or "table" '
+            "for the spot on the table straight ahead of the current view."
+        )
+    )
+    angle_deg: float | None = Field(
+        None,
+        ge=-110,
+        le=110,
+        description=(
+            "Turn the base to this angle at the observe pose first (+ = the "
+            "robot's left), e.g. to put it on the table to one side."
+        ),
     )
     drop_height_mm: int = Field(
         DEFAULT_DROP_HEIGHT_MM,
@@ -76,28 +106,21 @@ class _DropSkill(Skill[DropInput]):
             )
         if args.target.label is None:
             return SkillResult.error("give the target's label")
-        found = await find_located(ctx, args.target.label)
-        if isinstance(found, SkillResult):
-            return found
-        located, how = found
-        if located.best_point_m is None:
-            return SkillResult.error(
-                "can't place the target on the table", located=located.summary()
-            )
-        top = located.best_height_m or 0.0
-        release = np.array(
-            [
-                located.best_point_m[0],
-                located.best_point_m[1],
-                top + args.drop_height_mm / 1000,
-            ]
-        )
+        if args.angle_deg is not None:
+            failed = await go_observe(ctx, args.angle_deg)
+            if failed is not None:
+                return failed
+        where = await _drop_target(ctx, args.target.label)
+        if isinstance(where, SkillResult):
+            return where
+        label, how, point, top, summary = where
+        release = np.array([point[0], point[1], top + args.drop_height_mm / 1000])
         plan = await _plan_drop(ctx, self.kind, release)
         if isinstance(plan, str):
-            return SkillResult.error(plan, located=located.summary())
+            return SkillResult.error(plan, located=summary)
         path, lift, tilt = plan
         trace = [
-            f"target {located.label!r} ({how}) at {_mm(release[:2])} mm, top {top * 1000:.0f} mm"
+            f"target {label!r} ({how}) at {_mm(release[:2])} mm, top {top * 1000:.0f} mm"
         ]
 
         failed = await ctx.travel(path[0])
@@ -121,7 +144,7 @@ class _DropSkill(Skill[DropInput]):
         return SkillResult(
             {
                 "stage_reached": "dropped",
-                "target": located.label,
+                "target": label,
                 "release_mm": _mm(release),
                 "trace": trace,
             },
@@ -193,3 +216,41 @@ def _stage(failed: SkillResult, stage: str, trace: list[str]) -> SkillResult:
 
 def _mm(point: np.ndarray) -> list[int]:
     return [round(v * 1000) for v in point]
+
+
+async def _drop_target(
+    ctx: ArmContext, description: str
+) -> tuple[str, str, np.ndarray, float, dict[str, object]] | SkillResult:
+    """(label, how it was found, point on the table, its top height, summary)
+    for a drop target; the table itself needs no vision call."""
+    if is_table(description):
+        failed = await go_high(ctx, keep_turn=True)
+        if failed is not None:
+            return failed
+        spot = table_spot(ctx, await ctx.wrist_frame())
+        if spot is None:
+            return SkillResult.error("the middle of the view doesn't meet the table")
+        return "table", "the middle of the current view", spot, 0.0, {}
+    found = await find_located(ctx, description)
+    if isinstance(found, SkillResult):
+        return found
+    located, how = found
+    if located.best_point_m is None:
+        return SkillResult.error(
+            "can't place the target on the table", located=located.summary()
+        )
+    return (
+        located.label,
+        how,
+        located.best_point_m,
+        located.best_height_m or 0.0,
+        located.summary(),
+    )
+
+
+def table_spot(ctx: ArmContext, frame: PosedFrame) -> np.ndarray | None:
+    """Where the middle of the wrist image's line of sight meets the table."""
+    matrix = ctx.calibration.intrinsics.camera_matrix
+    return _cast(
+        ctx.calibration, frame.tool, (float(matrix[0, 2]), float(matrix[1, 2]))
+    )

@@ -73,7 +73,9 @@ Rules:
   (onto the table, a mat, into an open box); track_n_drop_side keeps the
   fingers near level (reaching over a rim or in from the side). Both find the
   target themselves and need something held; drop_height_mm is the release
-  height above the target's top (default 40).
+  height above the target's top (default 40). Target "table" (or ground,
+  platform, desk) needs no finding: it is the spot straight ahead of the view;
+  give angle_deg to put it to one side ("on the table to the left": +60).
 - If the item is in context_get but not in the wrist view, use look_at on it
   (when offered) before picking; else overview_n_turn towards its side.
 - After a pick reports stage_reached lifted, the arm is still gripping 6 cm

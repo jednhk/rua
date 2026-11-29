@@ -90,5 +90,9 @@ class SharedContext:
                 "angles_deg": grouped,
                 "seen_s_ago": None if age is None else round(age),
             }
+        out["always"] = [
+            'table: put things down on it with a drop to target "table" (the '
+            "spot straight ahead of the view; angle_deg turns there first)"
+        ]
         out["now_unix_s"] = round(now)
         return out

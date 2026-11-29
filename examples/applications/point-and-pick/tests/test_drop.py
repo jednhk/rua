@@ -47,3 +47,10 @@ def test_plan_drop_reports_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     plan = asyncio.run(drop._plan_drop(ctx, "side", np.array([0.5, 0.0, 0.05])))
     assert isinstance(plan, str)
     assert "no side drop" in plan
+
+
+def test_table_words() -> None:
+    for label in ("table", "the table", "Table top", "ground", "free spot on the desk"):
+        assert drop.is_table(label), label
+    for label in ("checkerboard paper", "table tennis ball", "red tape roll", ""):
+        assert not drop.is_table(label), label
