@@ -239,10 +239,16 @@ class Demo:
         self.idle_task = asyncio.create_task(self.idle_bob())
 
     async def idle_bob(self) -> None:
-        """Breathing at the observe pose: a slow, smooth rise and fall like an idle game character.
-        Two IK solutions (low and high) and joint goals streamed at 25 Hz along a cosine between
-        them, so each goal is a tiny step (the old 24-pose stepper started and stopped: jittery).
-        Fades in from wherever the arm is. Cancelling stops the stream at once (no command latency)."""
+        """Breathing at the observe pose: slow, continuous rise and fall.
+
+        Smoothness comes from three things (the old versions stuttered):
+        - goals reach the station at 50 Hz (JointStream's keepalive otherwise resends at 10 Hz,
+          turning every update into a 0.1 s step);
+        - the stream speed is ~1.5x the breath's own peak joint speed, so the arm glides after
+          the goal instead of darting to each one at 0.6 rad/s and waiting;
+        - each goal is aimed 0.1 s ahead to cover the station's lag.
+        Cancelling stops the stream at once (no command latency)."""
+        from point_and_pick import joint_stream
         from point_and_pick.joint_stream import JointStream, StreamEnded
 
         try:
@@ -254,17 +260,25 @@ class Demo:
                     return
                 ends.append(np.array(pose.joints[:5]))
             low, high = ends
+            peak = float(np.max(np.abs(high - low))) * math.pi / BOB_PERIOD_S  # peak joint speed of the cosine
+            speed = float(np.clip(1.5 * peak, 0.03, 0.3))
             start = np.array((await self.station.arm(self.arm).state()).measured_joints[:5])
-            async with JointStream(self.station, self.lease, self.arm, list(start), 0.6) as stream:
+            mid = (low + high) / 2
+            joint_stream.KEEPALIVE_SECONDS = 0.02  # 50 Hz goals for every stream (PD loops benefit too)
+            async with JointStream(self.station, self.lease, self.arm, list(start), speed) as stream:
+                # ease from wherever the arm is to the middle of the breath first (1.2 s)
+                t0 = time.perf_counter()
+                while (t := time.perf_counter() - t0) < 1.2:
+                    f = t / 1.2
+                    f = f * f * (3 - 2 * f)
+                    stream.set_goal([float(v) for v in start + f * (mid - start)])
+                    await asyncio.sleep(0.02)
                 t0 = time.perf_counter()
                 while True:
-                    t = time.perf_counter() - t0
-                    breath = 0.5 - 0.5 * math.cos(2 * math.pi * t / BOB_PERIOD_S)  # 0 -> 1 -> 0, smooth
-                    goal = low + breath * (high - low)
-                    fade = min(1.0, t / 1.0)
-                    fade = fade * fade * (3 - 2 * fade)  # smoothstep
-                    stream.set_goal([float(v) for v in start + fade * (goal - start)])
-                    await asyncio.sleep(0.04)
+                    t = time.perf_counter() - t0 + 0.1  # lead
+                    breath = 0.5 - 0.5 * math.cos(2 * math.pi * t / BOB_PERIOD_S + math.pi / 2)  # starts mid-breath
+                    stream.set_goal([float(v) for v in low + breath * (high - low)])
+                    await asyncio.sleep(0.02)
         except (asyncio.CancelledError, StreamEnded):
             pass
         except Exception as error:  # noqa: BLE001 -- idling must never take the demo down
