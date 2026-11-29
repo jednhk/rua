@@ -378,9 +378,33 @@ class Demo:
                 best, best_score = obj, score
         return best
 
+    async def resolve_meaning(self, query: str) -> Obj | None:
+        """Exact words first (instant); otherwise one text-only model call maps what the user said
+        ("the roll", "the drink") to a catalogued object, or None if nothing fits."""
+        obj = self.resolve(query)
+        if obj is not None or not self.objects:
+            return obj
+        catalog = {name: o.desc for name, o in self.objects.items()}
+        try:
+            response = await fp._openai().responses.create(model=fp.MODEL, input=[{"role": "user", "content": [{
+                "type": "input_text",
+                "text": "Objects on a robot's table (name: description):\n"
+                        + "\n".join(f"- {n}: {d}" for n, d in catalog.items())
+                        + f'\nThe user asked for "{query}". Which object do they most likely mean? Reply in JSON only: '
+                          '{"name": "<one of the names above>"} or {"name": null} if none fits.'}]}])
+            text = response.output_text
+            name = json.loads(text[text.index("{") : text.rindex("}") + 1]).get("name")
+        except Exception as error:  # noqa: BLE001
+            log(f"meaning lookup failed: {error}")
+            return None
+        if name and name in self.objects:
+            log(f"'{query}' -> {name}")
+            return self.objects[name]
+        return None
+
     async def locate_now(self, query: str) -> Obj:
         """Known object: fresh position from one template match (~40 ms). Unknown: one model call."""
-        obj = self.resolve(query)
+        obj = await self.resolve_meaning(query)
         if not self.at_observe:
             await self.go_observe()
         await self.stop_idle()
