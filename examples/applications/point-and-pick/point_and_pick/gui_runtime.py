@@ -430,6 +430,7 @@ class GuiController:
         self._scene_latest_bgr: NDArray[np.uint8] | None = None
         self._frame_events: dict[str, asyncio.Event] = {}
         self._stream_viewers: dict[str, int] = {}
+        self._viewer_seen_at: dict[str, float] = {}
 
         self._logs: deque[LogEntry] = deque(maxlen=MAX_LOG_ENTRIES)
         self._log_seq = 0
@@ -523,7 +524,14 @@ class GuiController:
         return [entry.to_dict() for entry in self._logs]
 
     def latest_jpeg(self, camera: str) -> bytes | None:
+        self._viewer_seen_at[camera] = time.monotonic()
         return self._jpegs.get(camera)
+
+    def _has_viewer(self, camera: str) -> bool:
+        if self._stream_viewers.get(camera, 0) > 0:
+            return True
+        last = self._viewer_seen_at.get(camera)
+        return last is not None and (time.monotonic() - last) < 3.0
 
     def add_stream_viewer(self, camera: str) -> None:
         self._stream_viewers[camera] = self._stream_viewers.get(camera, 0) + 1
@@ -794,7 +802,7 @@ class GuiController:
                     station, ctx, profile, profile.scene_camera, scene_size
                 )
             for extra in profile.extra_cameras:
-                if self._stream_viewers.get(extra, 0) > 0 and tick % 5 == 0:
+                if self._has_viewer(extra) and tick % 4 == 0:
                     await self._poll_one_camera(
                         station, ctx, profile, extra, scene_size
                     )

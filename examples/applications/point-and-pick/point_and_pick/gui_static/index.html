@@ -216,9 +216,10 @@
     .camera-card { flex: 1.3; }
     .camera-grid {
       flex: 1;
-      min-height: 0;
+      min-height: 260px;
       display: grid;
       grid-template-columns: 1fr;
+      grid-auto-rows: minmax(240px, 1fr);
       gap: 8px;
       padding: 8px;
       background: #080b10;
@@ -230,12 +231,13 @@
       border: 1px solid #1e293b;
       border-radius: 8px;
       overflow: hidden;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 220px;
+      min-height: 240px;
+      aspect-ratio: 4 / 3;
+      width: 100%;
     }
     .cam-tile img {
+      position: absolute;
+      inset: 0;
       width: 100%;
       height: 100%;
       object-fit: contain;
@@ -708,6 +710,7 @@
     let targetAgent = 'wrist';
     let showOverview = false;
     let activeCameraKey = '';
+    let cameraGeneration = 0;
 
     async function api(path, body) {
       const res = await fetch(path, {
@@ -981,6 +984,7 @@
         empty.style.display = 'flex';
         grid.style.display = 'none';
         if (activeCameraKey) {
+          cameraGeneration++;
           grid.innerHTML = '';
           activeCameraKey = '';
         }
@@ -994,19 +998,21 @@
       if (showOverview && s.profile.extra_cameras.includes('sim_overview')) {
         cams.push('sim_overview');
       }
-      const key = cams.join(',');
+      const key = `${s.station_url}|${cams.join(',')}`;
       if (forceRebuild || key !== activeCameraKey) {
         activeCameraKey = key;
+        const gen = ++cameraGeneration;
         grid.className = cams.length > 1 ? 'camera-grid dual' : 'camera-grid';
         grid.innerHTML = cams.map(name => `
           <div class="cam-tile">
-            <img src="/api/camera/${encodeURIComponent(name)}.mjpeg?t=${Date.now()}" alt="${name}" />
+            <img id="cam-img-${name}" alt="${name}" />
             <div class="cam-overlay">
               <span class="cam-tag">${name}</span>
-              <span class="cam-tag" id="cam-meta-${name}">…</span>
+              <span class="cam-tag" id="cam-meta-${name}">loading…</span>
             </div>
           </div>
         `).join('');
+        cams.forEach((name, idx) => startCameraPullLoop(name, gen, idx === 0 ? 55 : 180));
       }
       for (const name of cams) {
         const meta = (s.cameras && s.cameras[name]) || {};
@@ -1014,12 +1020,52 @@
         if (!el) continue;
         if (meta.error) {
           el.textContent = `err: ${meta.error}`;
-        } else {
+        } else if (meta.width) {
           const age = meta.age_ms != null ? ` · ${meta.age_ms} ms` : '';
-          const dim = meta.width ? ` · ${meta.width}×${meta.height}` : '';
-          el.textContent = `${meta.fps ?? 0} fps${age}${dim}`;
+          el.textContent = `${meta.fps ?? 0} fps${age} · ${meta.width}×${meta.height}`;
         }
       }
+    }
+
+    function startCameraPullLoop(name, gen, intervalMs) {
+      const target = document.getElementById(`cam-img-${name}`);
+      if (!target || gen !== cameraGeneration) return;
+      let prevObjectUrl = null;
+
+      async function pump() {
+        while (gen === cameraGeneration && document.body.contains(target)) {
+          const started = performance.now();
+          try {
+            const res = await fetch(`/api/camera/${encodeURIComponent(name)}.jpg?t=${Date.now()}`, {
+              cache: 'no-store',
+            });
+            if (res.ok) {
+              const blob = await res.blob();
+              if (blob.size > 0 && gen === cameraGeneration) {
+                const nextUrl = URL.createObjectURL(blob);
+                const pre = new Image();
+                pre.src = nextUrl;
+                await pre.decode().catch(() => {});
+                if (gen === cameraGeneration) {
+                  target.src = nextUrl;
+                  if (prevObjectUrl) URL.revokeObjectURL(prevObjectUrl);
+                  prevObjectUrl = nextUrl;
+                } else {
+                  URL.revokeObjectURL(nextUrl);
+                }
+              }
+            }
+          } catch (_) {
+            // Transient disconnect or server restart; retry smoothly.
+          }
+          const elapsed = performance.now() - started;
+          const wait = Math.max(25, intervalMs - elapsed);
+          await new Promise(r => setTimeout(r, wait));
+        }
+        if (prevObjectUrl) URL.revokeObjectURL(prevObjectUrl);
+      }
+
+      pump();
     }
 
     function renderContext() {

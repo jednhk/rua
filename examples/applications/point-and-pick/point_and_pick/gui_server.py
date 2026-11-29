@@ -233,6 +233,7 @@ class GuiServer:
                 f"Content-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY.decode()}\r\n"
                 "Cache-Control: no-cache\r\n"
                 "Connection: close\r\n\r\n"
+                f"--{MJPEG_BOUNDARY.decode()}\r\n"
             )
             writer.write(header.encode("ascii"))
             await writer.drain()
@@ -244,13 +245,14 @@ class GuiServer:
                 if jpeg is None:
                     continue
                 last_sent = jpeg
+                # WHY: Browsers buffer a multipart frame until the closing boundary arrives.
                 part = (
-                    b"--"
-                    + MJPEG_BOUNDARY
-                    + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                    b"Content-Type: image/jpeg\r\nContent-Length: "
                     + str(len(jpeg)).encode("ascii")
                     + b"\r\n\r\n"
                     + jpeg
+                    + b"\r\n--"
+                    + MJPEG_BOUNDARY
                     + b"\r\n"
                 )
                 writer.write(part)
