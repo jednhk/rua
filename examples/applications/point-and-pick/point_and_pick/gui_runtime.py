@@ -15,9 +15,10 @@ import math
 import os
 import re
 import signal
+import socket
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -49,6 +50,7 @@ from point_and_pick.object_finder import (
     encode_jpeg,
 )
 from point_and_pick.object_tracker import DEFAULT_MODEL as TRACKER_MODEL
+from point_and_pick.peer_link import PeerRegistry, PeerSnapshot
 from point_and_pick.scene_camera import SceneSource
 from point_and_pick.shared_context import SharedContext, context_file_for
 from point_and_pick.skills.agent_loop import (
@@ -79,6 +81,7 @@ from point_and_pick.skills.handover import (
 )
 from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill
+from point_and_pick.skills.peer import PeerCommand, PeerInspect
 from point_and_pick.skills.router import DEFAULT_ROBOT_TOOLS, SkillRouter
 from point_and_pick.skills.sequence import (
     PickAndDrop,
@@ -115,10 +118,13 @@ WRIST_POLL_WAIT_S = 0.012
 AUX_CAMERA_POLL_S = 0.12
 TELEMETRY_POLL_S = 0.35
 CAMERA_DISCOVERY_EVERY = 4
+PEER_POLL_S = 1.0
+PEER_DELEGABLE_INTENTS = frozenset({"pick", "pick_and_drop", "point"})
+"""Fast-path intents that look for an object, which may be on a peer's table."""
 
 ModeKind = Literal["sim", "real"]
 LogKind = Literal[
-    "system", "user", "agent", "scene", "vision", "motion", "error", "stop"
+    "system", "user", "agent", "scene", "peer", "vision", "motion", "error", "stop"
 ]
 
 WRIST_AGENT_EXTRA = """\
@@ -141,6 +147,37 @@ pointed_item is set only when the scene camera is calibrated.
   and ask; don't guess.
 Near a person only give_to_hand / place_on_hand / take_from_hand may move the
 arm; never raw SDK motion toward a hand.
+"""
+
+MULTI_ROBOT_INSTRUCTIONS = """\
+Multi-robot coordination:
+- Your robot name is {robot_name!r}. Connected peers: {peer_names}.
+- Each user prompt attaches live wrist camera images (and any calibrated scene
+  camera images) plus workspace context for both yourself (`self_{robot_name}_*`)
+  and reachable peers (`peer_<name>_*`).
+- The two arms may operate on the same table or on separate tables, and each has
+  its own base frame and `angle_deg` (never pass one robot's angle to another).
+- Ownership & safety: before calling ANY local motion tool (`track_n_pick_*`,
+  `track_n_drop_*`, `go_observe`, `observe_workspace`, `find_item`, `move_arms`,
+  `action_sequence`, `set_arm_gripper`), inspect all attached camera images and
+  contexts:
+  - If the target object or requested action belongs to a peer (e.g. visible in
+    `peer_<name>_wrist` / `peer_<name>_scene` and NOT in yours), do NOT move your
+    own arm. Delegate immediately using `peer_command(peer_name=..., request=...)`.
+  - If the target is clearly in your own view/workspace, carry it out yourself
+    and do not command the peer.
+  - If the target is not visible in any attached view or context yet, inspect
+    or survey first (or ask a peer via `peer_command` to survey/look without
+    picking yet), then let only the arm that finds it carry out the action.
+  - Use `peer_inspect` anytime you want refreshed views from both robots.
+  - {robot_name!r} is YOU, not a peer: never pass it to `peer_command` or
+    `peer_inspect`. Only these names are peers: {peer_names}.
+"""
+
+DELEGATED_WORKER_EXTRA = """\
+This task was delegated to you from a peer robot after comparing views. Carry
+out the request on this robot's arm (or report clearly if unsafe or not found).
+You cannot delegate back to another peer during a delegated request.
 """
 
 SCENE_AGENT_INSTRUCTIONS = """\
@@ -180,6 +217,8 @@ class ModeProfile:
 
     @property
     def config_path(self) -> Path:
+        if self.config is None:
+            return config_path_for(self.mode)
         return self.config.path or config_path_for(self.mode)
 
 
@@ -599,6 +638,9 @@ class GuiController:
         thinking_level: ThinkingChoice = DEFAULT_THINKING_LEVEL,
         provider: Provider = "gemini",
         vision_model: str | None = None,
+        robot_name: str | None = None,
+        peers: Sequence[str] = (),
+        peer_token: str | None = None,
     ) -> None:
         load_environment()
         self.station_url = (
@@ -608,6 +650,24 @@ class GuiController:
         self.thinking_level: ThinkingChoice = thinking_level
         self.provider: Provider = provider
         self.vision_model = vision_model
+        default_host_name = socket.gethostname().split(".")[0] or "arm"
+        raw_name = (
+            robot_name
+            or os.environ.get("POINT_AND_PICK_ROBOT_NAME")
+            or default_host_name
+        )
+        self.robot_name: str = _sanitize_robot_name(raw_name)
+        env_token = os.environ.get("POINT_AND_PICK_PEER_TOKEN")
+        effective_token = peer_token if peer_token is not None else env_token
+        self.peer_token: str | None = (
+            effective_token.strip()
+            if effective_token and effective_token.strip()
+            else None
+        )
+        self.peers = PeerRegistry(default_token=self.peer_token)
+        for spec in peers:
+            if spec.strip():
+                self.peers.add_peer(spec)
 
         self.managed = ManagedStation(self.log)
         self.shared = SharedContext()
@@ -624,6 +684,8 @@ class GuiController:
         self.ctx: ArmContext | None = None
         self.wrist_router: SkillRouter | None = None
         self.wrist_agent: AgentLoop | None = None
+        self.delegated_router: SkillRouter | None = None
+        self.delegated_agent: AgentLoop | None = None
         self.scene_router: SkillRouter | None = None
         self.scene_agent: AgentLoop | None = None
 
@@ -634,6 +696,7 @@ class GuiController:
         self.telemetry: dict[str, object] = {}
         self.cameras: dict[str, CameraMetrics] = {}
         self._jpegs: dict[str, bytes] = {}
+        self._raw_jpegs: dict[str, bytes] = {}
         self._scene_latest_bgr: NDArray[np.uint8] | None = None
         self._wrist_raw_jpeg: bytes | None = None
         """The newest wrist frame as the station sent it (no GUI overlay), for
@@ -649,6 +712,7 @@ class GuiController:
         self.client_seen: bool = False
         self._subscribers: set[asyncio.Queue[dict[str, object]]] = set()
         self._bg_tasks: list[asyncio.Task[None]] = []
+        self._peer_poll_task: asyncio.Task[None] | None = None
         self._job: asyncio.Task[None] | None = None
         self._idle_breath_task: asyncio.Task[None] | None = None
         self.idle_breath_enabled: bool = False
@@ -686,6 +750,38 @@ class GuiController:
     def _emit_state(self) -> None:
         self._broadcast({"type": "state", "state": self.snapshot()})
 
+    def _shared_items_list(self) -> list[dict[str, object]]:
+        return [
+            {
+                "label": item.label,
+                "angle_deg": round(item.angle_deg, 1),
+                "source": item.source,
+                "age_s": round(max(0.0, time.time() - item.seen_unix_s)),
+                "table_mm": item.table_mm,
+            }
+            for item in sorted(self.shared.items, key=lambda i: i.angle_deg)
+        ]
+
+    def peer_info(self) -> dict[str, object]:
+        """Compact state and shared context exposed to peer GUIs via `/api/peer/info`."""
+        profile = self.profile
+        return {
+            "ok": True,
+            "robot_name": self.robot_name,
+            "phase": self.phase,
+            "mode": None if profile is None else profile.mode,
+            "arm": self.arm,
+            "busy": self._job is not None and not self._job.done(),
+            "busy_label": self.busy_label,
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+            "has_scene_camera": profile is not None
+            and profile.scene_camera is not None,
+            "telemetry": self.telemetry,
+            "shared_context": self.shared.by_angle(),
+            "shared_items": self._shared_items_list(),
+        }
+
     def snapshot(self) -> dict[str, object]:
         profile = self.profile
         invite_payload: dict[str, object] | None = None
@@ -696,6 +792,7 @@ class GuiController:
                 "streaming": cam_name in self._jpegs,
             }
         return {
+            "robot_name": self.robot_name,
             "phase": self.phase,
             "station_url": self.station_url,
             "media_url": self.media_url or self.station_url,
@@ -755,16 +852,8 @@ class GuiController:
             "cameras": {name: m.to_dict() for name, m in self.cameras.items()},
             "telemetry": self.telemetry,
             "shared_context": self.shared.by_angle(),
-            "shared_items": [
-                {
-                    "label": item.label,
-                    "angle_deg": round(item.angle_deg, 1),
-                    "source": item.source,
-                    "age_s": round(max(0.0, time.time() - item.seen_unix_s)),
-                    "table_mm": item.table_mm,
-                }
-                for item in sorted(self.shared.items, key=lambda i: i.angle_deg)
-            ],
+            "shared_items": self._shared_items_list(),
+            "peers": [snap.summary_dict() for snap in self.peers.snapshots().values()],
         }
 
     def recent_logs(self, after_id: int = 0) -> list[dict[str, object]]:
@@ -782,6 +871,63 @@ class GuiController:
             return None
         metrics = self.cameras.get(camera)
         return jpeg, (0 if metrics is None else metrics.seq)
+
+    def latest_jpeg_by_role(self, role: str, *, raw: bool = True) -> bytes | None:
+        """Return latest wrist or scene JPEG (unannotated raw by default for peers)."""
+        profile = self.profile
+        camera: str | None = None
+        if profile is not None:
+            if role == "wrist":
+                camera = profile.wrist_camera
+            elif role == "scene":
+                camera = profile.scene_camera
+        if camera is None and role in self._jpegs:
+            camera = role
+        if camera is None:
+            return None
+        if raw and camera in self._raw_jpegs:
+            return self._raw_jpegs[camera]
+        return self._jpegs.get(camera)
+
+    async def peer_camera_jpeg(self, peer_name: str, role: str) -> bytes | None:
+        """Proxy a peer's wrist or scene JPEG for the local browser UI."""
+        if role not in ("wrist", "scene"):
+            return None
+        snap = self.peers.get_snapshot(peer_name)
+        if snap is not None and (time.time() - snap.fetched_at) < 0.4:
+            cached = snap.wrist_jpeg if role == "wrist" else snap.scene_jpeg
+            # A fresh info-only poll carries no frame: fetch instead of 404ing.
+            if cached is not None:
+                return cached
+        ep = self.peers.resolve_endpoint(peer_name)
+        if ep is None:
+            return None
+        refreshed = await self.peers.refresh_endpoint(
+            ep,
+            include_wrist=(role == "wrist"),
+            include_scene=(role == "scene"),
+        )
+        return refreshed.wrist_jpeg if role == "wrist" else refreshed.scene_jpeg
+
+    def start_peer_polling(self) -> None:
+        if self._peer_poll_task is not None and not self._peer_poll_task.done():
+            return
+        self._peer_poll_task = asyncio.create_task(self._peers_loop())
+
+    async def _peers_loop(self) -> None:
+        while True:
+            try:
+                if self.peers.has_peers():
+                    await self.peers.refresh_all(
+                        include_wrist=self.client_seen,
+                        include_scene=self.client_seen,
+                    )
+                    self._emit_state()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.log("error", f"Peer poll error: {error}")
+            await asyncio.sleep(PEER_POLL_S)
 
     def _has_viewer(self, camera: str) -> bool:
         if self._stream_viewers.get(camera, 0) > 0:
@@ -916,7 +1062,9 @@ class GuiController:
                 await power_on(station, arm)
 
             finder = LoggingFinder(self.provider, self.vision_model, self.log)
-            self.shared = SharedContext.load(context_file_for(profile.mode))
+            self.shared = SharedContext.load(
+                context_file_for(profile.mode, self.robot_name)
+            )
             ctx = ArmContext(
                 station,
                 lease if lease is not None else cast(Lease, None),
@@ -935,6 +1083,7 @@ class GuiController:
             self.ctx = ctx
             await self._rebuild_agents_for_context(station, lease, arm, ctx, profile)
             self._start_background_loops(station, ctx, profile)
+            self.start_peer_polling()
 
             self.phase = "connected"
             self._log_connected_summary(profile, arm)
@@ -1053,6 +1202,9 @@ class GuiController:
             return
         self.wrist_router = None
         self.wrist_agent = None
+        # No lease: this robot can't run delegated peer work either.
+        self.delegated_router = None
+        self.delegated_agent = None
         self.scene_router, self.scene_agent = self._build_scene_agent(ctx, profile)
 
     def _attach_scene_source(self, ctx: ArmContext, profile: ModeProfile) -> None:
@@ -1090,6 +1242,9 @@ class GuiController:
         ]
         if ctx.scene is not None and not ctx.phone_search_locked:
             wrist_skills.append(LookAt(ctx))
+        if self.peers.has_peers():
+            wrist_skills.append(PeerInspect(self._skill_peer_inspect))
+            wrist_skills.append(PeerCommand(self._skill_peer_command))
         robot_tools = RobotTools(station, lease, arm, [profile.wrist_camera])
         robot_context = await robot_tools.context()
         self.wrist_router = SkillRouter(
@@ -1098,22 +1253,38 @@ class GuiController:
             robot_tools=DEFAULT_ROBOT_TOOLS,
             log=lambda msg: self.log("motion", msg),
         )
+        self.delegated_router = self.wrist_router.without("peer_command")
         mode_note = (
             "\nOnly the wrist camera is active. Never ask for a phone/scene camera.\n"
             if ctx.scene is None or ctx.phone_search_locked
             else ""
         )
+        peer_note = (
+            "\n"
+            + MULTI_ROBOT_INSTRUCTIONS.format(
+                robot_name=self.robot_name,
+                peer_names=", ".join(self.peers.peer_names()),
+            )
+            if self.peers.has_peers()
+            else ""
+        )
         context_note = "\nRobot context: " + json.dumps(robot_context)
+        base_instructions = (
+            INSTRUCTIONS + "\n" + WRIST_AGENT_EXTRA + mode_note + context_note
+        )
         self.wrist_agent = AgentLoop(
             self.wrist_router,
             model=self.agent_model,
             thinking_level=self.thinking_level,
-            instructions=INSTRUCTIONS
-            + "\n"
-            + WRIST_AGENT_EXTRA
-            + mode_note
-            + context_note,
+            instructions=base_instructions + peer_note,
             log=lambda msg: self.log("agent", msg),
+        )
+        self.delegated_agent = AgentLoop(
+            self.delegated_router,
+            model=self.agent_model,
+            thinking_level=self.thinking_level,
+            instructions=base_instructions + "\n" + DELEGATED_WORKER_EXTRA,
+            log=lambda msg: self.log("peer", msg),
         )
         self.scene_router, self.scene_agent = self._build_scene_agent(ctx, profile)
 
@@ -1148,6 +1319,7 @@ class GuiController:
     ) -> None:
         self.cameras = {}
         self._jpegs = {}
+        self._raw_jpegs = {}
         self._scene_latest_bgr = None
         all_cams = [profile.wrist_camera]
         if profile.scene_camera is not None:
@@ -1220,12 +1392,18 @@ class GuiController:
             self._wrist_raw_jpeg = snapshot.jpeg
             lens = ctx.calibration.intrinsics
             dims = _jpeg_dimensions(snapshot.jpeg)
-            if not needs_overlay and dims == (lens.image_width, lens.image_height):
+            calibrated_size = dims == (lens.image_width, lens.image_height)
+            if not needs_overlay and calibrated_size:
                 jpeg = snapshot.jpeg
+                # Peers get the unannotated frame at the calibrated size.
+                self._raw_jpegs[camera] = snapshot.jpeg
                 metrics.width, metrics.height = dims
             else:
                 image = fit_to_size(
                     decode_jpeg(snapshot.jpeg), lens.image_width, lens.image_height
+                )
+                self._raw_jpegs[camera] = (
+                    snapshot.jpeg if calibrated_size else encode_jpeg(image)
                 )
                 if tracker_active and ctx.tracker is not None:
                     captured = (
@@ -1273,10 +1451,14 @@ class GuiController:
             _update_camera_timing(metrics, snapshot.captured_at_unix_ns, now)
             metrics.last_captured_ns = snapshot.captured_at_unix_ns
             image = decode_jpeg(snapshot.jpeg)
+            raw_jpeg = snapshot.jpeg
             if is_scene and scene_size is not None:
-                image = fit_to_size(image, *scene_size)
+                resized = fit_to_size(image, *scene_size)
+                if resized is not image:
+                    image = resized
+                    raw_jpeg = encode_jpeg(image)
                 self._scene_latest_bgr = image
-                jpeg = encode_jpeg(image)
+                jpeg = raw_jpeg
             else:
                 if is_scene:
                     self._scene_latest_bgr = image
@@ -1298,6 +1480,7 @@ class GuiController:
             metrics.height, metrics.width = image.shape[:2]
             metrics.error = None
             metrics.seq += 1
+            self._raw_jpegs[camera] = raw_jpeg
             self._jpegs[camera] = jpeg
             event.set()
         except asyncio.CancelledError:
@@ -1668,11 +1851,14 @@ class GuiController:
         self.ctx = None
         self.wrist_router = None
         self.wrist_agent = None
+        self.delegated_router = None
+        self.delegated_agent = None
         self.scene_router = None
         self.scene_agent = None
         self.telemetry = {}
         self.cameras = {}
         self._jpegs = {}
+        self._raw_jpegs = {}
         self._scene_latest_bgr = None
         self.shared = SharedContext()
 
@@ -1683,10 +1869,14 @@ class GuiController:
         self.phase = "disconnected"
         self._emit_state()
 
-    async def emergency_stop(self) -> dict[str, object]:
-        """Immediate stop: cancels active job and stops the arm (no lease needed)."""
+    async def emergency_stop(self, *, source: str = "operator") -> dict[str, object]:
+        """Immediate stop: cancels active job and stops the local arm (no lease needed)."""
         self.halted = True
-        self.halt_reason = "Operator emergency stop"
+        self.halt_reason = (
+            "Operator emergency stop"
+            if source == "operator"
+            else f"Emergency stop ({source})"
+        )
         await self._stop_idle_breath()
         if self._job is not None and not self._job.done():
             self._job.cancel()
@@ -1700,9 +1890,82 @@ class GuiController:
                     arm = await client.resolve_arm_name(None)
                     result = await client.arm(arm).stop()
                     outcome = str(result.outcome)
-        self.log("stop", f"STOP issued ({outcome}). Inspect arm before resuming.")
+        self.log(
+            "stop",
+            f"STOP issued by {source} ({outcome}). Inspect arm before resuming.",
+        )
         self._emit_state()
-        return {"ok": True, "outcome": outcome}
+        return {"ok": True, "robot_name": self.robot_name, "outcome": outcome}
+
+    async def emergency_stop_all(self) -> dict[str, object]:
+        """Stop both the local arm and all configured peers."""
+        local_task = self.emergency_stop(source="operator_all")
+        peers_task = self.peers.stop_all(from_peer=self.robot_name)
+        local_res, peer_res = await asyncio.gather(local_task, peers_task)
+        return {"ok": True, "local": local_res, "peers": peer_res}
+
+    async def add_peer(
+        self, spec: str, *, token: str | None = None
+    ) -> dict[str, object]:
+        try:
+            endpoint = self.peers.add_peer(spec, token=token)
+        except ValueError as error:
+            return {"ok": False, "error": str(error)}
+        self.start_peer_polling()
+        snap = await self.peers.refresh_endpoint(
+            endpoint, include_wrist=self.client_seen, include_scene=self.client_seen
+        )
+        if (
+            self.phase == "connected"
+            and self.station is not None
+            and self._lease_cm is not None
+            and self.ctx is not None
+            and self.profile is not None
+            and self.arm is not None
+            and (self._job is None or self._job.done())
+            and self.ctx.lease is not None
+        ):
+            await self._build_agents(
+                self.station, self.ctx.lease, self.arm, self.ctx, self.profile
+            )
+        self.log("peer", f"Added peer {snap.name} ({snap.url}).")
+        self._emit_state()
+        return {"ok": True, "peer": snap.summary_dict()}
+
+    def set_robot_name(self, name: str) -> dict[str, object]:
+        """Rename this robot (only while disconnected: the name picks its
+        workspace memory file and goes into the agent instructions)."""
+        cleaned = _sanitize_robot_name(name)
+        if not name.strip():
+            return {"ok": False, "error": "Name cannot be empty."}
+        if self.phase != "disconnected":
+            return {
+                "ok": False,
+                "error": "Disconnect from the station first: the name selects "
+                "this robot's workspace memory and agent identity.",
+            }
+        if cleaned.lower() in (n.lower() for n in self.peers.peer_names()):
+            return {"ok": False, "error": f"A peer is already named {cleaned!r}."}
+        old = self.robot_name
+        self.robot_name = cleaned
+        if old != cleaned:
+            self.log("system", f"Robot renamed {old} -> {cleaned}.")
+        self._emit_state()
+        return {"ok": True, "robot_name": cleaned}
+
+    def set_peer_token(self, token: str | None) -> None:
+        """Set the token peers must present (and that we present to them)."""
+        cleaned = token.strip() if token and token.strip() else None
+        self.peer_token = cleaned
+        self.peers.set_default_token(cleaned)
+
+    def remove_peer(self, name_or_url: str) -> dict[str, object]:
+        removed = self.peers.remove_peer(name_or_url)
+        if not removed:
+            return {"ok": False, "error": f"Peer {name_or_url!r} not found."}
+        self.log("peer", f"Removed peer {name_or_url}.")
+        self._emit_state()
+        return {"ok": True}
 
     def submit_request(
         self,
@@ -1746,12 +2009,84 @@ class GuiController:
         if self._job is not None and not self._job.done():
             return {"ok": False, "error": "Agent is busy; wait or press STOP."}
         self.log("user", cleaned)
-        event = AgentEvent("task", {"type": "task", "request": cleaned})
-        self._start_job(
-            cleaned,
-            self._run_wrist_event(event, start_observe=start_observe),
-        )
+        if self.peers.has_peers():
+            self._start_job(
+                cleaned,
+                self._run_wrist_task(cleaned),
+            )
+        else:
+            event = AgentEvent("task", {"type": "task", "request": cleaned})
+            self._start_job(
+                cleaned,
+                self._run_wrist_event(event, start_observe=start_observe),
+            )
         return {"ok": True}
+
+    async def handle_peer_command(
+        self,
+        *,
+        from_peer: str,
+        request: str,
+        wait: bool = True,
+        start_observe: bool = True,
+        timeout_s: float = 120.0,
+    ) -> dict[str, object]:
+        """Execute a single-hop command delegated from a peer GUI."""
+        cleaned = request.strip()
+        if not cleaned:
+            return {"ok": False, "status_code": 400, "error": "Empty peer request."}
+        if self.phase != "connected" or self.delegated_agent is None:
+            return {
+                "ok": False,
+                "status_code": 409,
+                "error": f"{self.robot_name} is {self.phase}.",
+            }
+        if self.halted:
+            return {
+                "ok": False,
+                "status_code": 409,
+                "error": f"{self.robot_name} is halted: {self.halt_reason}",
+            }
+        if self._job is not None and not self._job.done():
+            return {
+                "ok": False,
+                "status_code": 409,
+                "error": f"{self.robot_name} is busy: {self.busy_label}",
+            }
+        self.log("peer", f"[{from_peer} -> {self.robot_name}] {cleaned}")
+        outcome: dict[str, object] = {}
+        self._start_job(
+            f"Peer ({from_peer}): {cleaned[:42]}",
+            self._run_delegated_event(
+                from_peer, cleaned, start_observe=start_observe, outcome=outcome
+            ),
+        )
+        job = self._job
+        assert job is not None
+        if not wait:
+            return {
+                "ok": True,
+                "robot_name": self.robot_name,
+                "status": "started",
+                "accepted": True,
+            }
+        try:
+            await asyncio.wait_for(asyncio.shield(job), timeout=timeout_s)
+        except TimeoutError:
+            return {
+                "ok": False,
+                "status_code": 504,
+                "robot_name": self.robot_name,
+                "error": f"Timed out waiting for {self.robot_name} after {timeout_s:.0f}s",
+            }
+        except asyncio.CancelledError:
+            return {
+                "ok": False,
+                "status_code": 409,
+                "robot_name": self.robot_name,
+                "error": f"{self.robot_name} task was cancelled",
+            }
+        return outcome
 
     async def run_action(
         self, action: str, payload: dict[str, object]
@@ -1773,6 +2108,8 @@ class GuiController:
         if action == "reset_chat":
             if self.wrist_agent is not None:
                 self.wrist_agent.reset()
+            if self.delegated_agent is not None:
+                self.delegated_agent.reset()
             if self.scene_agent is not None:
                 self.scene_agent.reset()
             self.log("system", "Conversation history cleared.")
@@ -1825,6 +2162,8 @@ class GuiController:
         self.thinking_level = level
         if self.wrist_agent is not None:
             self.wrist_agent.thinking_level = level
+        if self.delegated_agent is not None:
+            self.delegated_agent.thinking_level = level
         if self.scene_agent is not None:
             self.scene_agent.thinking_level = level
         self.log("system", f"Agent thinking level set to {level!r}.")
@@ -1975,6 +2314,177 @@ class GuiController:
                     f"Could not enable arm: {enabled.outcome} {enabled.detail}"
                 )
 
+    async def _gather_multi_robot_context(
+        self, peer_name: str | None = None
+    ) -> tuple[dict[str, object], dict[str, bytes]]:
+        """Fetch live views and shared context from peers and self."""
+        if peer_name is not None and self._is_self_name(peer_name):
+            # The model asked to inspect itself: return only the local view.
+            snaps: dict[str, PeerSnapshot] = {}
+        elif peer_name is not None:
+            endpoint = self.peers.resolve_endpoint(peer_name)
+            if endpoint is None:
+                return {
+                    "error": f"Unknown peer {peer_name!r}",
+                    "available_peers": self.peers.peer_names(),
+                }, {}
+            snap = await self.peers.refresh_endpoint(
+                endpoint, include_wrist=True, include_scene=True
+            )
+            snaps = {snap.name: snap}
+        else:
+            snaps = await self.peers.refresh_all(include_wrist=True, include_scene=True)
+
+        images: dict[str, bytes] = {}
+        self_wrist = self.latest_jpeg_by_role("wrist", raw=True)
+        if self_wrist is not None:
+            images[f"self_{self.robot_name}_wrist"] = self_wrist
+        self_scene = self.latest_jpeg_by_role("scene", raw=True)
+        if self_scene is not None:
+            images[f"self_{self.robot_name}_scene"] = self_scene
+
+        peers_payload: dict[str, object] = {}
+        for name, snap in snaps.items():
+            peers_payload[name] = {
+                "reachable": snap.reachable,
+                "phase": snap.phase,
+                "mode": snap.mode,
+                "busy": snap.busy,
+                "busy_label": snap.busy_label,
+                "halted": snap.halted,
+                "halt_reason": snap.halt_reason,
+                "has_scene_camera": snap.has_scene_camera,
+                "telemetry": snap.telemetry,
+                "shared_context": snap.shared_context,
+                "error": snap.error,
+            }
+            if snap.wrist_jpeg is not None:
+                images[f"peer_{name}_wrist"] = snap.wrist_jpeg
+            if snap.scene_jpeg is not None:
+                images[f"peer_{name}_scene"] = snap.scene_jpeg
+
+        payload: dict[str, object] = {
+            "self_robot": {
+                "name": self.robot_name,
+                "mode": None if self.profile is None else self.profile.mode,
+                "has_scene_camera": (
+                    self.profile is not None and self.profile.scene_camera is not None
+                ),
+                "telemetry": self.telemetry,
+                "shared_context": self.shared.by_angle(),
+            },
+            "peers": peers_payload,
+        }
+        return payload, images
+
+    async def _skill_peer_inspect(
+        self, peer_name: str | None
+    ) -> tuple[dict[str, object], dict[str, bytes]]:
+        return await self._gather_multi_robot_context(peer_name)
+
+    def _is_self_name(self, name: str) -> bool:
+        return name.strip().lower() == self.robot_name.lower()
+
+    async def _skill_peer_command(
+        self, peer_name: str, request: str, wait: bool
+    ) -> SkillResult:
+        if self._is_self_name(peer_name):
+            return SkillResult.error(
+                f"{peer_name!r} is you, not a peer: carry this out with your own "
+                "tools instead of peer_command.",
+                available_peers=self.peers.peer_names(),
+            )
+        self.log("peer", f"[{self.robot_name} -> {peer_name}] {request}")
+        result, snap = await self.peers.send_command(
+            peer_name,
+            request,
+            from_peer=self.robot_name,
+            wait=wait,
+        )
+        cameras: dict[str, bytes] = {}
+        if snap is not None:
+            if snap.wrist_jpeg is not None:
+                cameras[f"peer_{snap.name}_wrist"] = snap.wrist_jpeg
+            if snap.scene_jpeg is not None:
+                cameras[f"peer_{snap.name}_scene"] = snap.scene_jpeg
+        if not result.get("ok"):
+            return SkillResult.error(
+                str(result.get("error", f"Peer {peer_name!r} failed")),
+                peer=peer_name,
+                **{k: v for k, v in result.items() if k != "ok"},
+            )
+        reply = result.get("reply")
+        if reply:
+            self.log("peer", f"[{peer_name} -> {self.robot_name}] {reply}")
+        return SkillResult({"peer": peer_name, **result}, cameras=cameras)
+
+    async def _run_wrist_task(self, request: str) -> None:
+        context_data, images = await self._gather_multi_robot_context()
+        event = AgentEvent(
+            "task",
+            {"type": "task", "request": request, **context_data},
+            images=images,
+        )
+        # Defer go_high when peers exist so a non-acting arm never moves first.
+        await self._run_wrist_event(event, start_observe=False)
+
+    async def _run_delegated_event(
+        self,
+        from_peer: str,
+        request: str,
+        *,
+        start_observe: bool,
+        outcome: dict[str, object],
+    ) -> None:
+        assert self.ctx is not None
+        assert self.delegated_router is not None
+        assert self.delegated_agent is not None
+        try:
+            await self._ensure_powered()
+            if start_observe:
+                async with self.delegated_router.motion_lock():
+                    moved = await go_high(self.ctx, keep_turn=True)
+                if moved is not None:
+                    self.log("motion", f"Observe pose skipped: {moved.text}")
+            event = AgentEvent(
+                "peer_command",
+                {
+                    "type": "peer_command",
+                    "from_peer": from_peer,
+                    "request": request,
+                    "self_robot": self.robot_name,
+                },
+            )
+            reply = await self.delegated_agent.handle(event)
+            self.log("peer", f"[{self.robot_name} reply to {from_peer}] {reply}")
+            halted_by_reply = reply.startswith("Stopped: a call halted")
+            if halted_by_reply:
+                self.halted = True
+                self.halt_reason = reply
+            outcome.update(
+                {
+                    "ok": not halted_by_reply,
+                    "robot_name": self.robot_name,
+                    "status": "halted" if halted_by_reply else "completed",
+                    "reply": reply,
+                    "halted": self.halted,
+                    "halt_reason": self.halt_reason,
+                    "telemetry": self.telemetry,
+                }
+            )
+            self._emit_state()
+        except Exception as error:
+            outcome.update(
+                {
+                    "ok": False,
+                    "status_code": 500,
+                    "robot_name": self.robot_name,
+                    "status": "error",
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+            raise
+
     async def _run_wrist_event(self, event: AgentEvent, *, start_observe: bool) -> None:
         assert self.ctx is not None
         assert self.wrist_router is not None
@@ -1984,6 +2494,18 @@ class GuiController:
             str(event.data.get("request", "")) if event.kind == "task" else ""
         )
         direct = parse_direct_intent(request_text) if request_text else None
+        if (
+            direct is not None
+            and direct.kind in PEER_DELEGABLE_INTENTS
+            and self.peers.has_peers()
+        ):
+            # The object may be on a peer's table: only the wrist agent sees the
+            # peers' cameras and can delegate. The fast path would search here,
+            # fail, and fall back to moving this arm.
+            self.log(
+                "system", "Peers paired: sending this to the agent (it can delegate)."
+            )
+            direct = None
         if direct is not None:
             self.log(
                 "system",
@@ -2101,7 +2623,17 @@ class GuiController:
         self._emit_state()
 
     async def shutdown(self) -> None:
+        if self._peer_poll_task is not None:
+            self._peer_poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._peer_poll_task
+            self._peer_poll_task = None
         await self.disconnect(stop_managed=True)
+
+
+def _sanitize_robot_name(raw: str) -> str:
+    safe = "".join(c if c.isalnum() or c in ("-", "_") else "-" for c in raw.strip())
+    return safe.strip("-") or "arm"
 
 
 def cast_thinking(raw: str) -> ThinkingChoice:

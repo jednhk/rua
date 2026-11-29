@@ -18,6 +18,7 @@ does this):  uv run --project examples/mujoco_sim --no-sync python \\
 import asyncio
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -115,8 +116,12 @@ def main(socket_directory: Path) -> None:
         "world_from_camera": world_from_camera(data, SCENE_CAMERA).tolist(),
     }
     CALIBRATION.mkdir(exist_ok=True)
-    (CALIBRATION / "sim_wrist_camera.json").write_text(json.dumps(wrist_data, indent=2))
-    (CALIBRATION / "sim_scene_camera.json").write_text(json.dumps(scene_data, indent=2))
+    _atomic_write(
+        CALIBRATION / "sim_wrist_camera.json", json.dumps(wrist_data, indent=2)
+    )
+    _atomic_write(
+        CALIBRATION / "sim_scene_camera.json", json.dumps(scene_data, indent=2)
+    )
     sim_config_path = CALIBRATION / "sim_config.json"
     existing_survey = None
     if sim_config_path.exists():
@@ -135,11 +140,17 @@ def main(socket_directory: Path) -> None:
         "wrist_calibration": wrist_data,
         "scene_calibration": scene_data,
     }
-    sim_config_path.write_text(json.dumps(sim_config, indent=2) + "\n")
+    _atomic_write(sim_config_path, json.dumps(sim_config, indent=2) + "\n")
     offset = np.round(tool_from_camera[:3, 3] * 1000).astype(int).tolist()
     print(
         f"Wrote {sim_config_path} (camera {offset} mm from the tool) and legacy sim_*_camera.json"
     )
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(text)
+    tmp.replace(path)
 
 
 if __name__ == "__main__":

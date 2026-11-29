@@ -49,8 +49,34 @@ def main(
             "sim/real: launch that station and attach; attach: only connect."
         ),
     ] = "auto",
-    host: Annotated[str, Parameter(help="Local bind address.")] = "127.0.0.1",
+    host: Annotated[
+        str, Parameter(help="Local bind address (use 0.0.0.0 for LAN peers).")
+    ] = "127.0.0.1",
     port: Annotated[int, Parameter(help="Local HTTP port for the GUI.")] = 8795,
+    name: Annotated[
+        str | None,
+        Parameter(
+            help="Robot/agent name shared with peers (default: $POINT_AND_PICK_ROBOT_NAME or hostname)."
+        ),
+    ] = None,
+    peer: Annotated[
+        tuple[str, ...],
+        Parameter(
+            help="Peer gui.py URL (repeatable, e.g. --peer http://192.168.1.20:8795 or arm-b=http://...)."
+        ),
+    ] = (),
+    peer_token: Annotated[
+        str | None,
+        Parameter(help="Optional shared bearer token for /api/peer/* endpoints."),
+    ] = None,
+    allow_remote_ui: Annotated[
+        bool,
+        Parameter(
+            help="Let other computers use this GUI's controls, not just the "
+            "token-checked peer endpoints. Off by default: the arm can be driven "
+            "from the controls."
+        ),
+    ] = False,
     station_url: Annotated[
         str | None,
         Parameter(
@@ -97,6 +123,10 @@ def main(
                 mode=mode,
                 host=host,
                 port=port,
+                robot_name=name,
+                peers=peer,
+                peer_token=peer_token,
+                allow_remote_ui=allow_remote_ui,
                 station_url=station_url,
                 headless=headless,
                 phone=phone,
@@ -114,6 +144,10 @@ async def _serve(
     mode: StartMode,
     host: str,
     port: int,
+    robot_name: str | None,
+    peers: tuple[str, ...],
+    peer_token: str | None,
+    allow_remote_ui: bool,
     station_url: str | None,
     headless: bool,
     phone: bool,
@@ -129,10 +163,36 @@ async def _serve(
         thinking_level=thinking_level,
         provider=provider,
         vision_model=vision_model,
+        robot_name=robot_name,
+        peers=peers,
+        peer_token=peer_token,
     )
-    server = GuiServer(controller, host=host, port=port)
+    server = GuiServer(
+        controller, host=host, port=port, allow_remote_ui=allow_remote_ui
+    )
     await server.start()
-    print(f"Point and Pick GUI running at {server.url}", flush=True)
+    controller.start_peer_polling()
+    print(
+        f"Point and Pick GUI ({controller.robot_name}) running at {server.url}",
+        flush=True,
+    )
+    if peers:
+        print(f"Configured peers: {', '.join(peers)}", flush=True)
+        if host in ("127.0.0.1", "localhost") and any(
+            "127.0.0.1" not in p and "localhost" not in p for p in peers
+        ):
+            print(
+                "Note: --host is localhost; pass --host 0.0.0.0 so remote peers can reach this GUI.",
+                flush=True,
+            )
+    if server.network_mode != "local" and not controller.peer_token:
+        print(
+            "Warning: listening on the network without a peer token; anyone who "
+            "can reach this port can send this robot peer commands. Set one in "
+            "the Setup tab or with --peer-token.",
+            flush=True,
+        )
+    print("Setup tab: pair with another robot without any flags.", flush=True)
     print("Press Ctrl+C here to stop safely.", flush=True)
 
     startup_task = asyncio.create_task(

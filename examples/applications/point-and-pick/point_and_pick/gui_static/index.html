@@ -214,26 +214,34 @@
 
     /* Cameras */
     .camera-card { flex: 1.3; }
+    /* One row per robot; rows share the card height so every feed stays fully
+       visible (images letterbox inside their tile instead of overflowing). */
     .camera-grid {
       flex: 1;
       min-height: 260px;
       display: grid;
-      grid-template-columns: 1fr;
-      grid-auto-rows: minmax(240px, 1fr);
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-rows: minmax(0, 1fr);
       gap: 8px;
       padding: 8px;
       background: #080b10;
+      overflow: auto;
     }
-    .camera-grid.dual { grid-template-columns: 1fr 1fr; }
     .cam-tile {
       position: relative;
       background: #05070b;
       border: 1px solid #1e293b;
       border-radius: 8px;
       overflow: hidden;
-      min-height: 240px;
-      aspect-ratio: 4 / 3;
-      width: 100%;
+      min-height: 120px;
+      min-width: 0;
+    }
+    .cam-tile.peer { border-color: rgba(168, 85, 247, 0.55); }
+    .cam-tile.peer .cam-tag:first-child { border-color: rgba(168, 85, 247, 0.6); color: #e9d5ff; }
+    @media (max-width: 1050px) {
+      /* Page scrolls here, so give each tile a real 4:3 size instead. */
+      .camera-grid { grid-auto-rows: auto; overflow: visible; }
+      .cam-tile { aspect-ratio: 4 / 3; min-height: 180px; }
     }
     .cam-tile img {
       position: absolute;
@@ -426,6 +434,7 @@
     .log-row.user { background: rgba(99, 102, 241, 0.14); }
     .log-row.agent { background: rgba(34, 197, 94, 0.10); }
     .log-row.scene { background: rgba(56, 189, 248, 0.10); }
+    .log-row.peer { background: rgba(168, 85, 247, 0.12); }
     .log-row.error, .log-row.stop { background: rgba(239, 68, 68, 0.16); color: #fecaca; }
     .log-time { color: #64748b; font-size: 11px; }
     .log-tag {
@@ -442,6 +451,7 @@
     .log-row.user .log-tag { background: #4338ca; color: #e0e7ff; }
     .log-row.agent .log-tag { background: #15803d; color: #dcfce7; }
     .log-row.scene .log-tag { background: #0369a1; color: #e0f2fe; }
+    .log-row.peer .log-tag { background: #7e22ce; color: #f3e8ff; }
     .log-row.vision .log-tag { background: #7c3aed; color: #ede9fe; }
     .log-row.motion .log-tag { background: #334155; color: #e2e8f0; }
     .log-row.error .log-tag, .log-row.stop .log-tag { background: #b91c1c; color: #fff; }
@@ -556,14 +566,171 @@
     .modal h3 { margin: 0 0 8px; font-size: 16px; color: #fde68a; }
     .modal p { margin: 0 0 16px; color: var(--muted); }
     .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    /* Top-level views: Control | Setup */
+    .view-tabs {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .view-tabs button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 4px 12px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+    .view-tabs button.active { background: var(--accent); color: #fff; }
+    .view-tabs .tab-badge {
+      display: inline-block;
+      min-width: 16px;
+      margin-left: 5px;
+      padding: 0 4px;
+      border-radius: 99px;
+      background: var(--real);
+      color: #1c1917;
+      font-size: 10px;
+      line-height: 16px;
+      text-align: center;
+    }
+    body.view-setup main { display: none; }
+    #setup-view { display: none; }
+    body.view-setup #setup-view {
+      display: block;
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px;
+    }
+    .setup-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      max-width: 1280px;
+      margin: 0 auto;
+      align-items: start;
+    }
+    .setup-grid .span-2 { grid-column: 1 / -1; }
+    @media (max-width: 1050px) { .setup-grid { grid-template-columns: 1fr; } }
+    .setup-grid .card { overflow: visible; }
+    .setup-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .setup-row:last-child { margin-bottom: 0; }
+    .setup-label {
+      width: 120px;
+      flex: none;
+      color: var(--muted);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .setup-input {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      min-width: 0;
+    }
+    .setup-hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .setup-code {
+      flex: 1;
+      min-width: 0;
+      background: var(--bg);
+      border: 1px dashed #3a4c6b;
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-family: var(--mono);
+      font-size: 13px;
+      word-break: break-all;
+      user-select: all;
+    }
+    .checklist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+    .checklist li {
+      display: grid;
+      grid-template-columns: 22px 1fr auto;
+      gap: 8px;
+      align-items: center;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    .check-icon {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 800;
+    }
+    .check-icon.ok { background: var(--ok-bg); color: #86efac; }
+    .check-icon.todo { background: var(--real-bg); color: var(--real); }
+    .check-icon.optional { background: var(--panel-2); color: var(--muted); }
+    .check-title { font-weight: 600; font-size: 13px; }
+    .check-detail { color: var(--muted); font-size: 12px; }
+    .result-box {
+      margin-top: 10px;
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 13px;
+      display: none;
+    }
+    .result-box.show { display: block; }
+    .result-box.ok { background: var(--ok-bg); border: 1px solid rgba(34,197,94,0.4); color: #bbf7d0; }
+    .result-box.err { background: var(--danger-bg); border: 1px solid rgba(239,68,68,0.5); color: #fecaca; }
+    .result-box.info { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+    .result-box ul { margin: 6px 0 0; padding-left: 18px; color: inherit; opacity: 0.9; }
+    .peer-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .peer-table th {
+      text-align: left;
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      font-weight: 600;
+      padding: 0 8px 6px 0;
+    }
+    .peer-table td { padding: 6px 8px 6px 0; border-top: 1px solid var(--border); vertical-align: middle; }
+    .peer-table td.mono { font-family: var(--mono); font-size: 12px; }
+    .peer-table .peer-err { color: #fca5a5; font-size: 12px; }
+    .warn-note {
+      background: var(--real-bg);
+      border: 1px solid rgba(245,158,11,0.45);
+      color: #fde68a;
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 12px;
+      margin-top: 8px;
+    }
+    .steps-list { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13px; }
+    .steps-list li::marker { color: var(--muted); font-weight: 700; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <span>Point &amp; Pick</span>
+      <span class="view-tabs" role="tablist">
+        <button id="tab-control" class="active" onclick="switchView('control')">Control</button>
+        <button id="tab-setup" onclick="switchView('setup')">Setup<span id="setup-badge" class="tab-badge" style="display:none;"></span></button>
+      </span>
       <span id="mode-pill" class="pill"><span class="dot"></span><span id="mode-text">Disconnected</span></span>
       <span id="models-pill" class="pill" title="Active Gemini control &amp; vision models">Carbon · Hydrogen</span>
+      <span id="peer-pills" style="display:inline-flex; gap:6px; flex-wrap:wrap;"></span>
       <span id="key-pill" class="pill real" style="display:none; cursor:pointer;" onclick="toggleDrawer()" title="Click to configure GEMINI_API_KEY">Set GEMINI_API_KEY</span>
       <span id="busy-pill" class="pill" style="display:none;"><span class="dot"></span><span id="busy-text">Working…</span></span>
     </div>
@@ -575,6 +742,7 @@
       <button id="btn-real" class="real-btn" onclick="launchMode('real')">Start Real</button>
       <button id="btn-disconnect" onclick="disconnectStation()" style="display:none;">Disconnect</button>
       <button onclick="toggleDrawer()">Settings</button>
+      <button id="btn-stop-all" class="danger stop-btn" style="display:none;" onclick="emergencyStopAll()" title="Stop this arm and all connected peers">Stop All</button>
       <button class="danger stop-btn" onclick="emergencyStop()">STOP · Esc</button>
     </div>
   </header>
@@ -602,6 +770,8 @@
     <button class="small" onclick="applyGripperConfig()">Apply Gripper</button>
     <span style="color:#334155;">|</span>
     <label><input type="checkbox" id="opt-phone-lock" onchange="togglePhoneLock()" /> Lock off scene-camera search</label>
+    <span style="color:#334155;">|</span>
+    <button class="small" onclick="switchView('setup')">Peers &amp; network → Setup tab</button>
     <span id="hw-status" style="margin-left:auto; color:var(--muted);"></span>
   </div>
 
@@ -741,6 +911,90 @@
     </div>
   </main>
 
+  <section id="setup-view" aria-label="Setup">
+    <div class="setup-grid">
+
+      <section class="card">
+        <div class="card-head"><span>Checklist</span><span id="setup-summary" class="pill">…</span></div>
+        <div class="card-body"><ul id="setup-checklist" class="checklist"></ul></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span>This Robot</span><span id="setup-net-pill" class="pill">…</span></div>
+        <div class="card-body">
+          <div class="setup-row">
+            <span class="setup-label">Name</span>
+            <input id="setup-name" class="setup-input" style="width:170px;" />
+            <button class="small" id="setup-name-btn" onclick="saveRobotName()">Rename</button>
+            <span id="setup-name-hint" class="setup-hint" style="margin:0;"></span>
+          </div>
+          <div class="setup-row">
+            <span class="setup-label">Network access</span>
+            <select id="setup-net" class="setup-input" style="font-family:var(--sans);"></select>
+            <button class="small primary" onclick="applyNetwork()">Apply</button>
+          </div>
+          <p class="setup-hint" style="margin:-4px 0 10px 128px;">
+            Other computers can only use the peer link, with the token. The
+            arm's controls stay on this computer.
+          </p>
+          <div class="setup-row">
+            <span class="setup-label">Peer token</span>
+            <span id="setup-token" class="setup-code" style="flex:0 1 260px;">—</span>
+            <button class="small" onclick="toggleToken()" id="setup-token-show">Show</button>
+            <button class="small" onclick="newToken()">New token</button>
+          </div>
+          <div class="setup-row" style="align-items:stretch;">
+            <span class="setup-label" style="padding-top:8px;">Pairing code</span>
+            <span id="setup-pair-code" class="setup-code">—</span>
+            <button class="small primary" id="setup-copy-btn" onclick="copyPairingCode()">Copy</button>
+          </div>
+          <p id="setup-pair-hint" class="setup-hint" style="margin-left:128px;"></p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span>Connect to Another Robot</span></div>
+        <div class="card-body">
+          <p class="setup-hint" style="margin:0 0 8px;">
+            On the other computer, open <b>Setup</b> and copy its pairing code. Paste it
+            here and press <b>Pair</b>. Both robots then add each other.
+          </p>
+          <div class="setup-row">
+            <input id="setup-peer-code" class="setup-input" style="flex:1;" placeholder="http://192.168.1.20:8795?token=…" />
+            <button class="small" onclick="testPeer()">Test</button>
+            <button class="small primary" onclick="pairPeer()">Pair</button>
+          </div>
+          <div id="setup-pair-result" class="result-box"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span>Peers</span><span id="setup-peer-count" class="pill">0</span></div>
+        <div class="card-body">
+          <table class="peer-table">
+            <thead><tr><th>Robot</th><th>Address</th><th>Status</th><th></th></tr></thead>
+            <tbody id="setup-peer-rows"></tbody>
+          </table>
+          <p id="setup-no-peers" class="setup-hint">No peers yet. Pair with one on the left.</p>
+        </div>
+      </section>
+
+      <section class="card span-2">
+        <div class="card-head"><span>First Live Test (Two Real Arms)</span></div>
+        <div class="card-body">
+          <ol class="steps-list">
+            <li>Every item in the checklist is green on <b>both</b> computers, and each shows the other's cameras in the bottom row of <b>Control</b>.</li>
+            <li>Put an object where only one arm's wrist camera can see it. Keep a hand near each arm's physical stop. <b>STOP · Esc</b> stops this arm only; <b>Stop All</b> stops both.</li>
+            <li>On the <i>other</i> robot's GUI, start with no motion: <code>Which robot can see the red block? Don't move.</code></li>
+            <li>Then ask <code>Pick up the red block</code>. The console should show <code>[this -&gt; peer]</code>. The asking arm stays still and the peer picks.</li>
+            <li>While nothing is moving, press <b>Stop All</b> once to check both arms halt. Then press <b>Acknowledge &amp; Resume</b> on each.</li>
+          </ol>
+        </div>
+      </section>
+
+    </div>
+  </section>
+
   <div id="torque-modal" class="modal-backdrop">
     <div class="modal">
       <h3>Support the Arm Before Torque Off</h3>
@@ -847,6 +1101,321 @@
 
     async function emergencyStop() {
       await api('/api/stop');
+    }
+
+    async function emergencyStopAll() {
+      await api('/api/peers/stop_all');
+    }
+
+    async function removePeer(peer) {
+      await api('/api/peers', { action: 'remove', peer });
+      refreshSetup();
+    }
+
+    // ---------------- Setup tab ----------------
+    let currentView = 'control';
+    let setupInfo = null;
+    let tokenVisible = false;
+    let setupTimer = null;
+
+    function switchView(view) {
+      currentView = view === 'setup' ? 'setup' : 'control';
+      document.body.classList.toggle('view-setup', currentView === 'setup');
+      document.getElementById('tab-control').classList.toggle('active', currentView === 'control');
+      document.getElementById('tab-setup').classList.toggle('active', currentView === 'setup');
+      try { localStorage.setItem('pnp-view', currentView); } catch (_) {}
+      if (currentView === 'setup') {
+        document.getElementById('settings-drawer').classList.remove('open');
+        refreshSetup();
+      } else {
+        // Camera tiles were hidden; rebuild so their pull loops restart cleanly.
+        renderCameras(true);
+      }
+    }
+
+    async function setupApi(body) {
+      try {
+        const res = await fetch('/api/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return await res.json();
+      } catch (err) {
+        return { ok: false, error: String(err) };
+      }
+    }
+
+    async function refreshSetup() {
+      try {
+        const res = await fetch('/api/setup', { cache: 'no-store' });
+        if (res.ok) setupInfo = await res.json();
+      } catch (_) {}
+      renderSetup();
+    }
+
+    function setupLoop() {
+      clearTimeout(setupTimer);
+      // Poll faster while the tab is open; slowly otherwise (for the badge).
+      const delay = currentView === 'setup' ? 2000 : 8000;
+      setupTimer = setTimeout(async () => {
+        if (!document.hidden) await refreshSetup();
+        setupLoop();
+      }, delay);
+    }
+
+    // Only touch the DOM when content changes, so buttons stay clickable while
+    // the state poll re-renders every 300 ms.
+    function setHtml(id, html) {
+      const el = document.getElementById(id);
+      if (el && el.dataset.rendered !== html) {
+        el.innerHTML = html;
+        el.dataset.rendered = html;
+      }
+    }
+
+    function checklistItems() {
+      const s = appState || {};
+      const info = setupInfo || {};
+      const peers = Array.isArray(s.peers) ? s.peers : [];
+      const reachable = peers.filter(p => p.reachable);
+      const streaming = reachable.filter(p => p.phase === 'connected' && p.has_wrist_frame !== false);
+      const netOn = info.network && info.network.mode !== 'local';
+      const localOnlyPeers = peers.length > 0 && peers.every(p => /^https?:\/\/(127\.|localhost)/.test(p.url || ''));
+      const clash = peers.find(p => p.name && s.robot_name && p.name.toLowerCase() === s.robot_name.toLowerCase());
+      return [
+        {
+          ok: s.phase === 'connected',
+          title: 'Arm station connected',
+          detail: s.phase === 'connected' ? `${s.mode || ''} arm ${s.arm || ''}`.trim() : 'Start the station, then Attach (or Start Real) on the Control tab.',
+          fix: s.phase === 'connected' ? null : ['Open Control', "switchView('control')"],
+        },
+        {
+          ok: Boolean(s.gemini_key_set),
+          title: 'Gemini API key set',
+          detail: s.gemini_key_set ? 'Both computers need their own key.' : 'Needed on both computers: each one runs its own agent.',
+          fix: s.gemini_key_set ? null : ['Set key', "switchView('control'); toggleDrawer()"],
+        },
+        {
+          ok: Boolean(s.robot_name) && !clash,
+          title: `Unique robot name: ${s.robot_name || '—'}`,
+          detail: clash ? 'A peer has the same name. Rename one robot.' : 'Each robot needs a different name, e.g. arm-a and arm-b.',
+          fix: null,
+        },
+        {
+          ok: Boolean(netOn) || localOnlyPeers,
+          title: 'Network access on',
+          detail: netOn
+            ? `Listening on ${info.network.mode === 'all' ? 'all networks' : info.network.ip}.`
+            : localOnlyPeers
+              ? 'Not needed: every peer runs on this computer.'
+              : 'Off: the other computer cannot reach this one. Pairing turns it on for you.',
+          fix: netOn || localOnlyPeers ? null : ['Turn on', 'enableBestNetwork()'],
+        },
+        {
+          ok: Boolean(info.token),
+          title: 'Peer token set',
+          detail: info.token ? 'Included in the pairing code.' : 'Created automatically when network access turns on.',
+          fix: null,
+        },
+        {
+          ok: reachable.length > 0,
+          title: 'Paired with another robot',
+          detail: reachable.length ? reachable.map(p => p.name).join(', ') : (peers.length ? 'Peer added but not reachable. See Peers.' : 'Paste the other robot\'s pairing code below.'),
+          fix: null,
+        },
+        {
+          ok: streaming.length > 0,
+          title: "Peer's arm connected and cameras live",
+          detail: streaming.length ? 'Its feeds show in the bottom row of Control.' : 'The peer GUI must be attached to its own station.',
+          fix: null,
+        },
+      ];
+    }
+
+    function renderSetup() {
+      const items = checklistItems();
+      const todo = items.filter(i => !i.ok).length;
+      const badge = document.getElementById('setup-badge');
+      badge.style.display = todo ? 'inline-block' : 'none';
+      badge.textContent = String(todo);
+      if (currentView !== 'setup') return;
+
+      const summary = document.getElementById('setup-summary');
+      summary.className = todo ? 'pill real' : 'pill ok';
+      summary.textContent = todo ? `${todo} to do` : 'Ready';
+      setHtml('setup-checklist', items.map(i => `
+        <li>
+          <span class="check-icon ${i.ok ? 'ok' : 'todo'}">${i.ok ? '✓' : '!'}</span>
+          <span><div class="check-title">${escapeHtml(i.title)}</div><div class="check-detail">${escapeHtml(i.detail)}</div></span>
+          ${i.fix ? `<button class="small" onclick="${i.fix[1]}">${escapeHtml(i.fix[0])}</button>` : '<span></span>'}
+        </li>`).join(''));
+
+      const info = setupInfo;
+      if (!info || !info.ok) return;
+
+      // Name
+      const nameInput = document.getElementById('setup-name');
+      if (document.activeElement !== nameInput) nameInput.value = info.robot_name || '';
+      nameInput.disabled = !info.can_rename;
+      document.getElementById('setup-name-btn').disabled = !info.can_rename;
+      document.getElementById('setup-name-hint').textContent = info.can_rename ? '' : 'Disconnect to rename';
+
+      // Network selector
+      const net = info.network || { mode: 'local' };
+      const sel = document.getElementById('setup-net');
+      const options = [{ value: 'local', label: 'Off: this computer only' }];
+      for (const a of info.addresses || []) {
+        options.push({ value: `ip:${a.ip}`, label: `On: ${a.ip} (${a.label})` });
+      }
+      options.push({ value: 'all', label: 'On: all networks (0.0.0.0)' });
+      const current = net.mode === 'ip' ? `ip:${net.ip}` : net.mode;
+      if (!options.some(o => o.value === current)) options.push({ value: current, label: `On: ${net.ip || current}` });
+      if (document.activeElement !== sel) {
+        sel.innerHTML = options.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join('');
+        sel.value = current;
+      }
+      const netPill = document.getElementById('setup-net-pill');
+      netPill.className = net.mode === 'local' ? 'pill' : 'pill ok';
+      netPill.textContent = net.mode === 'local' ? 'Local only' : `Reachable · port ${info.port}`;
+
+      // Token & pairing code
+      const tokenEl = document.getElementById('setup-token');
+      tokenEl.textContent = info.token ? (tokenVisible ? info.token : '•'.repeat(12) + info.token.slice(-4)) : 'none yet';
+      document.getElementById('setup-token-show').textContent = tokenVisible ? 'Hide' : 'Show';
+      const codeEl = document.getElementById('setup-pair-code');
+      const copyBtn = document.getElementById('setup-copy-btn');
+      if (info.pairing_code) {
+        codeEl.textContent = info.pairing_code;
+        copyBtn.disabled = false;
+        setHtml('setup-pair-hint', 'Paste this into the <b>other</b> computer\'s Setup tab. It contains the token: share it only with your peer.');
+      } else {
+        codeEl.textContent = 'Turn on network access to get a code';
+        copyBtn.disabled = true;
+        setHtml('setup-pair-hint', '<button class="small primary" onclick="enableBestNetwork()">Turn on network access</button>');
+      }
+
+      // Peers table
+      const peers = (appState && Array.isArray(appState.peers)) ? appState.peers : [];
+      document.getElementById('setup-peer-count').textContent = String(peers.length);
+      document.getElementById('setup-no-peers').style.display = peers.length ? 'none' : 'block';
+      setHtml('setup-peer-rows', peers.map(p => {
+        let cls = 'pill danger', label = 'Unreachable';
+        if (p.reachable) {
+          if (p.halted) { cls = 'pill danger'; label = 'Halted'; }
+          else if (p.busy) { cls = 'pill sim'; label = 'Busy'; }
+          else if (p.phase === 'connected') { cls = 'pill ok'; label = 'Ready'; }
+          else { cls = 'pill'; label = `No arm (${p.phase})`; }
+        }
+        return `<tr>
+          <td><b>${escapeHtml(p.name)}</b></td>
+          <td class="mono">${escapeHtml(p.url)}</td>
+          <td><span class="${cls}">${escapeHtml(label)}</span>${p.error && !p.reachable ? `<div class="peer-err">${escapeHtml(friendlyPeerError(p.error))}</div>` : ''}</td>
+          <td style="white-space:nowrap; text-align:right;">
+            <button class="small" onclick='testPeer(${JSON.stringify(p.url)})'>Test</button>
+            <button class="small" onclick='removePeer(${JSON.stringify(p.url)})'>Remove</button>
+          </td>
+        </tr>`;
+      }).join(''));
+    }
+
+    function friendlyPeerError(err) {
+      const e = String(err || '');
+      if (/401/.test(e)) return 'Token rejected: re-pair with its current pairing code.';
+      if (/refused/i.test(e)) return 'Nothing listening: is its GUI running with network access on?';
+      if (/timed? ?out/i.test(e)) return 'No answer: check the network and its firewall.';
+      if (/Not polled yet/.test(e)) return 'Checking…';
+      return e.length > 140 ? e.slice(0, 140) + '…' : e;
+    }
+
+    function showPairResult(res, pendingText) {
+      const box = document.getElementById('setup-pair-result');
+      if (pendingText) {
+        box.className = 'result-box show info';
+        box.textContent = pendingText;
+        return;
+      }
+      box.className = `result-box show ${res.ok ? 'ok' : 'err'}`;
+      const head = res.ok ? (res.message || 'OK') : (res.error || 'Failed');
+      const steps = Array.isArray(res.steps) && res.steps.length
+        ? `<ul>${res.steps.map(s => `<li>${escapeHtml(s)}</li>`).join('')}</ul>` : '';
+      box.innerHTML = `${escapeHtml(head)}${steps}`;
+    }
+
+    async function testPeer(code) {
+      const value = code || document.getElementById('setup-peer-code').value.trim();
+      if (!value) return showPairResult({ ok: false, error: 'Paste a pairing code or URL first.' });
+      showPairResult(null, `Testing ${value.split('?')[0]}…`);
+      showPairResult(await setupApi({ action: 'test_peer', code: value }));
+    }
+
+    async function pairPeer() {
+      const input = document.getElementById('setup-peer-code');
+      const value = input.value.trim();
+      if (!value) return showPairResult({ ok: false, error: 'Paste the other robot\'s pairing code first.' });
+      showPairResult(null, 'Pairing…');
+      const res = await setupApi({ action: 'pair', code: value });
+      showPairResult(res);
+      if (res.ok) input.value = '';
+      refreshSetup();
+    }
+
+    async function saveRobotName() {
+      const name = document.getElementById('setup-name').value.trim();
+      const res = await setupApi({ action: 'set_name', name });
+      if (!res.ok) showPairResult(res);
+      refreshSetup();
+    }
+
+    async function applyNetwork() {
+      const value = document.getElementById('setup-net').value;
+      const body = value.startsWith('ip:')
+        ? { action: 'set_network', mode: 'ip', ip: value.slice(3) }
+        : { action: 'set_network', mode: value };
+      const res = await setupApi(body);
+      if (!res.ok) showPairResult(res);
+      refreshSetup();
+    }
+
+    async function enableBestNetwork() {
+      if (currentView !== 'setup') switchView('setup');
+      const addrs = (setupInfo && setupInfo.addresses) || [];
+      const body = addrs.length
+        ? { action: 'set_network', mode: 'ip', ip: addrs[0].ip }
+        : { action: 'set_network', mode: 'all' };
+      const res = await setupApi(body);
+      if (!res.ok) showPairResult(res);
+      refreshSetup();
+    }
+
+    async function newToken() {
+      if (!confirm('Make a new token? Robots already paired will need to pair again.')) return;
+      await setupApi({ action: 'new_token' });
+      tokenVisible = true;
+      refreshSetup();
+    }
+
+    function toggleToken() {
+      tokenVisible = !tokenVisible;
+      renderSetup();
+    }
+
+    async function copyPairingCode() {
+      const code = setupInfo && setupInfo.pairing_code;
+      if (!code) return;
+      const btn = document.getElementById('setup-copy-btn');
+      try {
+        await navigator.clipboard.writeText(code);
+      } catch (_) {
+        const range = document.createRange();
+        range.selectNodeContents(document.getElementById('setup-pair-code'));
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand('copy');
+      }
+      btn.textContent = 'Copied ✓';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
     }
 
     async function runAction(action, extra) {
@@ -1091,28 +1660,56 @@
       speechRec.start();
     }
 
+    let lastSyncedStationUrl = null;
+
     function renderState() {
       if (!appState) return;
       const s = appState;
       const connected = s.phase === 'connected';
       const launching = s.phase.startsWith('launching') || s.phase === 'connecting';
 
+      // Station URL box mirrors this GUI's station (e.g. :8892 for arm-b),
+      // unless the operator is editing it or has typed a different URL.
+      const urlInput = document.getElementById('station-url');
+      if (s.station_url && document.activeElement !== urlInput
+          && (lastSyncedStationUrl === null || urlInput.value === lastSyncedStationUrl)) {
+        urlInput.value = s.station_url;
+        lastSyncedStationUrl = s.station_url;
+      }
+
       // Mode pill
       const modePill = document.getElementById('mode-pill');
       const modeText = document.getElementById('mode-text');
+      const rName = s.robot_name ? `${s.robot_name} · ` : '';
       modePill.className = 'pill';
       if (connected && s.mode === 'sim') {
         modePill.classList.add('sim');
-        modeText.textContent = `Simulator · ${s.arm || 'arm'}`;
+        modeText.textContent = `${rName}Simulator · ${s.arm || 'arm'}`;
       } else if (connected && s.mode === 'real') {
         modePill.classList.add('real');
-        modeText.textContent = `Real Arm · ${s.arm || 'so101'}`;
+        modeText.textContent = `${rName}Real Arm · ${s.arm || 'so101'}`;
       } else if (launching) {
         modePill.classList.add('sim');
-        modeText.textContent = s.phase.replace('_', ' ') + '…';
+        modeText.textContent = rName + s.phase.replace('_', ' ') + '…';
       } else {
-        modeText.textContent = 'Disconnected';
+        modeText.textContent = rName + 'Disconnected';
       }
+
+      // Peers header pills, Stop All button & settings list
+      const peers = Array.isArray(s.peers) ? s.peers : [];
+      document.getElementById('btn-stop-all').style.display = peers.length ? 'inline-block' : 'none';
+      document.getElementById('peer-pills').innerHTML = peers.map(p => {
+        let cls = 'pill';
+        let label = 'Offline';
+        if (p.reachable) {
+          if (p.halted) { cls = 'pill danger'; label = 'Halted'; }
+          else if (p.busy) { cls = 'pill sim'; label = p.busy_label || 'Busy'; }
+          else if (p.phase === 'connected') { cls = 'pill ok'; label = p.mode || 'Ready'; }
+          else { cls = 'pill'; label = p.phase || 'Idle'; }
+        }
+        return `<span class="${cls}" title="${escapeHtml(p.url || '')}"><span class="dot"></span>Peer ${escapeHtml(p.name)}: ${escapeHtml(label)}</span>`;
+      }).join('');
+      renderSetup();
 
       // Busy pill
       // Busy pill & model pills
@@ -1264,7 +1861,11 @@
       const s = appState;
       const empty = document.getElementById('camera-empty');
       const grid = document.getElementById('camera-grid');
-      if (!s || s.phase !== 'connected' || !s.profile) {
+      const peers = (s && Array.isArray(s.peers)) ? s.peers : [];
+      const activePeers = peers.filter(p => p.reachable && p.phase === 'connected');
+      const localConnected = Boolean(s && s.phase === 'connected' && s.profile);
+
+      if (!localConnected && !activePeers.length) {
         empty.style.display = 'flex';
         grid.style.display = 'none';
         if (activeCameraKey) {
@@ -1277,59 +1878,108 @@
       empty.style.display = 'none';
       grid.style.display = 'grid';
 
-      const cams = [s.profile.wrist_camera];
-      if (s.profile.scene_camera) cams.push(s.profile.scene_camera);
-      if (showOverview && s.profile.extra_cameras.includes('sim_overview')) {
-        cams.push('sim_overview');
+      const descriptors = [];
+      if (localConnected) {
+        const localCams = [s.profile.wrist_camera];
+        if (s.profile.scene_camera) localCams.push(s.profile.scene_camera);
+        if (showOverview && s.profile.extra_cameras.includes('sim_overview')) {
+          localCams.push('sim_overview');
+        }
+        for (const name of localCams) {
+          descriptors.push({
+            id: `local:${name}`,
+            label: `${s.robot_name || 'self'} · ${name}`,
+            url: `/api/camera/${encodeURIComponent(name)}.jpg`,
+            intervalMs: name === s.profile.wrist_camera ? 22 : 120,
+            localName: name,
+          });
+        }
       }
-      const key = `${s.station_url}|${cams.join(',')}`;
+      for (const peer of activePeers) {
+        descriptors.push({
+          id: `peer:${peer.name}:wrist`,
+          label: `peer:${peer.name} · wrist`,
+          url: `/api/peers/${encodeURIComponent(peer.name)}/camera/wrist.jpg`,
+          intervalMs: 250,
+          peerObj: peer,
+        });
+        if (peer.has_scene_camera) {
+          descriptors.push({
+            id: `peer:${peer.name}:scene`,
+            label: `peer:${peer.name} · scene`,
+            url: `/api/peers/${encodeURIComponent(peer.name)}/camera/scene.jpg`,
+            intervalMs: 350,
+            peerObj: peer,
+          });
+        }
+      }
+
+      const key = `${s.station_url}|${descriptors.map(d => d.id).join(',')}`;
       if (forceRebuild || key !== activeCameraKey) {
         activeCameraKey = key;
         const gen = ++cameraGeneration;
-        grid.className = cams.length > 1 ? 'camera-grid dual' : 'camera-grid';
-        grid.innerHTML = cams.map(name => `
-          <div class="cam-tile">
-            <img id="cam-img-${name}" alt="${name}" />
+        // Lay out one row per robot (self first, then each peer), so a peer's
+        // feed never wraps below the visible card area.
+        const rowOf = d => (d.peerObj ? `peer:${d.peerObj.name}` : 'self');
+        const rowSizes = new Map();
+        for (const d of descriptors) rowSizes.set(rowOf(d), (rowSizes.get(rowOf(d)) || 0) + 1);
+        const cols = Math.max(1, ...rowSizes.values());
+        grid.className = 'camera-grid';
+        grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+        let prevRow = null;
+        grid.innerHTML = descriptors.map((d, idx) => {
+          const row = rowOf(d);
+          const startsRow = row !== prevRow;
+          prevRow = row;
+          return `
+          <div class="cam-tile${d.peerObj ? ' peer' : ''}"${startsRow ? ' style="grid-column-start:1;"' : ''}>
+            <img id="cam-img-${idx}" alt="${escapeHtml(d.label)}" />
             <div class="cam-overlay">
               <div style="display:flex; gap:5px; align-items:center;">
-                <span class="cam-tag">${name}</span>
-                <span class="cam-tag" id="cam-src-${name}" style="display:none;"></span>
+                <span class="cam-tag">${escapeHtml(d.label)}</span>
+                <span class="cam-tag" id="cam-src-${idx}" style="display:none;"></span>
               </div>
-              <span class="cam-tag" id="cam-meta-${name}">loading…</span>
+              <span class="cam-tag" id="cam-meta-${idx}">loading…</span>
             </div>
           </div>
-        `).join('');
-        cams.forEach((name, idx) => startCameraPullLoop(name, gen, idx === 0 ? 22 : 120));
+        `;
+        }).join('');
+        descriptors.forEach((d, idx) => startCameraPullLoop(`cam-img-${idx}`, d.url, gen, d.intervalMs));
       }
-      for (const name of cams) {
-        const meta = (s.cameras && s.cameras[name]) || {};
-        const srcEl = document.getElementById(`cam-src-${name}`);
-        if (srcEl) {
-          if (meta.direct_usb) {
-            srcEl.style.display = 'inline-block';
-            srcEl.className = 'cam-tag usb';
-            srcEl.textContent = 'USB DIRECT';
-          } else if (meta.transport === 'livekit' || name.startsWith('phone_')) {
-            srcEl.style.display = 'inline-block';
-            srcEl.className = 'cam-tag livekit';
-            srcEl.textContent = 'LIVEKIT';
-          } else {
-            srcEl.style.display = 'none';
+      descriptors.forEach((d, idx) => {
+        const el = document.getElementById(`cam-meta-${idx}`);
+        if (!el) return;
+        if (d.localName) {
+          const name = d.localName;
+          const meta = (s.cameras && s.cameras[name]) || {};
+          const srcEl = document.getElementById(`cam-src-${idx}`);
+          if (srcEl) {
+            if (meta.direct_usb) {
+              srcEl.style.display = 'inline-block';
+              srcEl.className = 'cam-tag usb';
+              srcEl.textContent = 'USB DIRECT';
+            } else if (meta.transport === 'livekit' || name.startsWith('phone_')) {
+              srcEl.style.display = 'inline-block';
+              srcEl.className = 'cam-tag livekit';
+              srcEl.textContent = 'LIVEKIT';
+            } else {
+              srcEl.style.display = 'none';
+            }
           }
+          if (meta.error) {
+            el.textContent = `err: ${meta.error}`;
+          } else if (meta.width) {
+            const age = meta.age_ms != null ? ` · ${meta.age_ms} ms` : '';
+            el.textContent = `${meta.fps ?? 0} fps${age} · ${meta.width}×${meta.height}`;
+          }
+        } else if (d.peerObj) {
+          el.textContent = d.peerObj.busy ? (d.peerObj.busy_label || 'busy') : (d.peerObj.mode || 'peer');
         }
-        const el = document.getElementById(`cam-meta-${name}`);
-        if (!el) continue;
-        if (meta.error) {
-          el.textContent = `err: ${meta.error}`;
-        } else if (meta.width) {
-          const age = meta.age_ms != null ? ` · ${meta.age_ms} ms` : '';
-          el.textContent = `${meta.fps ?? 0} fps${age} · ${meta.width}×${meta.height}`;
-        }
-      }
+      });
     }
 
-    function startCameraPullLoop(name, gen, intervalMs) {
-      const target = document.getElementById(`cam-img-${name}`);
+    function startCameraPullLoop(imgId, baseUrl, gen, intervalMs) {
+      const target = document.getElementById(imgId);
       if (!target || gen !== cameraGeneration) return;
       let prevObjectUrl = null;
       let lastSeq = 0;
@@ -1343,9 +1993,11 @@
           const started = performance.now();
           let gotNewFrame = false;
           try {
+            // Local feeds send X-Frame-Seq: ask only for a newer frame (204 if
+            // none yet). Peer feeds send no seq, so they keep plain polling.
             const url = lastSeq > 0
-              ? `/api/camera/${encodeURIComponent(name)}.jpg?after=${lastSeq}`
-              : `/api/camera/${encodeURIComponent(name)}.jpg?t=${Date.now()}`;
+              ? `${baseUrl}?after=${lastSeq}`
+              : `${baseUrl}?t=${Date.now()}`;
             const res = await fetch(url, { cache: 'no-store' });
             if (res.status === 200) {
               const hdrSeq = parseInt(res.headers.get('x-frame-seq') || '0', 10);
@@ -1382,23 +2034,38 @@
 
     function renderContext() {
       const container = document.getElementById('context-list');
-      const items = (appState && appState.shared_items) || [];
-      if (!items.length) {
+      const selfName = (appState && appState.robot_name) || 'self';
+      const localItems = ((appState && appState.shared_items) || []).map(item => ({ ...item, _owner: selfName, _local: true }));
+      const peerItems = [];
+      const peers = (appState && Array.isArray(appState.peers)) ? appState.peers : [];
+      for (const peer of peers) {
+        if (Array.isArray(peer.shared_items)) {
+          for (const item of peer.shared_items) {
+            peerItems.push({ ...item, _owner: peer.name, _local: false });
+          }
+        }
+      }
+      const allItems = localItems.concat(peerItems);
+      if (!allItems.length) {
         container.innerHTML = '<span style="color:var(--muted); font-size:12px;">No surveyed objects yet. Run <strong>Survey Table</strong> or ask the agent to look around.</span>';
         return;
       }
-      container.innerHTML = items.map(item => {
+      container.innerHTML = allItems.map(item => {
         const safeLabel = escapeHtml(item.label);
         const jsLabel = JSON.stringify(item.label);
         const ang = item.angle_deg >= 0 ? `+${item.angle_deg}°` : `${item.angle_deg}°`;
+        const ownerTag = peers.length ? `${escapeHtml(item._owner)} · ` : '';
+        const actions = item._local
+          ? `<button class="small" onclick="runAction('observe', {angle_deg: ${Number(item.angle_deg)}})">Look</button>
+             <button class="small" onclick='sendPreset("Pick up " + ${jsLabel} + " from above")'>Pick Top</button>
+             <button class="small" onclick='sendPreset("Pick up " + ${jsLabel} + " from the side")'>Side</button>`
+          : `<button class="small" onclick='sendPreset("Ask " + ${JSON.stringify(item._owner)} + " to pick up " + ${jsLabel})'>Pick (${escapeHtml(item._owner)})</button>`;
         return `
           <div class="item-chip">
             <span class="item-angle">${ang}</span>
             <span>${safeLabel}</span>
-            <span class="item-src">${escapeHtml(item.source)} · ${item.age_s}s</span>
-            <button class="small" onclick="runAction('observe', {angle_deg: ${Number(item.angle_deg)}})">Look</button>
-            <button class="small" onclick='sendPreset("Pick up " + ${jsLabel} + " from above")'>Pick Top</button>
-            <button class="small" onclick='sendPreset("Pick up " + ${jsLabel} + " from the side")'>Side</button>
+            <span class="item-src">${ownerTag}${escapeHtml(item.source)} · ${item.age_s}s</span>
+            ${actions}
           </div>
         `;
       }).join('');
@@ -1408,7 +2075,7 @@
       const el = document.getElementById('log-stream');
       const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
       const filtered = allLogs.filter(entry => {
-        if (logFilter === 'chat') return ['user', 'agent', 'scene', 'error', 'stop'].includes(entry.kind);
+        if (logFilter === 'chat') return ['user', 'agent', 'scene', 'peer', 'error', 'stop'].includes(entry.kind);
         if (logFilter === 'motion') return ['motion', 'vision', 'error', 'stop', 'system'].includes(entry.kind);
         return true;
       });
@@ -1477,6 +2144,15 @@
     });
 
     pollStateLoop();
+    try {
+      if (location.hash === '#setup' || (!location.hash && localStorage.getItem('pnp-view') === 'setup')) {
+        switchView('setup');
+      }
+    } catch (_) {
+      if (location.hash === '#setup') switchView('setup');
+    }
+    refreshSetup();
+    setupLoop();
   </script>
 </body>
 </html>

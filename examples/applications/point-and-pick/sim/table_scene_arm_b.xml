@@ -1,0 +1,32 @@
+<!-- Table scene for Arm B in dual-sim peer testing: blue block and white ball, NO red block. -->
+<mujoco model="point_and_pick_table_arm_b">
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="160" elevation="-20"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <texture type="2d" name="table" builtin="checker" mark="edge" rgb1="0.62 0.5 0.36" rgb2="0.58 0.46 0.33"
+      markrgb="0.5 0.4 0.3" width="300" height="300"/>
+    <material name="table" texture="table" texuniform="true" texrepeat="8 8" reflectance="0.05"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 3.5" dir="0 0 -1" directional="true"/>
+    <light pos="0.6 0.4 1.2" dir="-0.4 -0.3 -1" diffuse="0.4 0.4 0.4"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="table"/>
+
+    <camera name="scene" pos="0.75 0 0.45" xyaxes="0 1 0 -0.5547 0 0.832" fovy="60"/>
+
+    <body name="blue_block" pos="0.22 0.0 0.016">
+      <freejoint/>
+      <geom type="box" size="0.03 0.02 0.015" rgba="0.15 0.3 0.85 1" mass="0.05" friction="1 0.01 0.001"/>
+    </body>
+    <body name="white_ball" pos="0.28 0.06 0.025">
+      <freejoint/>
+      <geom type="sphere" size="0.025" rgba="0.95 0.95 0.95 1" mass="0.04" friction="1 0.01 0.001"/>
+    </body>
+  </worldbody>
+</mujoco>

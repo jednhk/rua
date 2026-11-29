@@ -43,6 +43,8 @@ class SkillRouter:
         robot: RobotTools | None = None,
         robot_tools: Collection[str] = DEFAULT_ROBOT_TOOLS,
         log: Callable[[str], None] | None = None,
+        *,
+        motion: asyncio.Lock | None = None,
     ) -> None:
         self._skills = {skill.name: skill for skill in skills}
         self.robot = robot
@@ -50,8 +52,19 @@ class SkillRouter:
         clash = self._skills.keys() & self._robot_tools
         if clash:
             raise ValueError(f"Skill names clash with robot tools: {sorted(clash)}")
-        self._motion = asyncio.Lock()
+        self._motion = motion if motion is not None else asyncio.Lock()
         self._log = log
+
+    def without(self, *excluded_skills: str) -> "SkillRouter":
+        """Return a view of this router excluding named skills, sharing its motion lock."""
+        excluded = set(excluded_skills)
+        return SkillRouter(
+            [skill for name, skill in self._skills.items() if name not in excluded],
+            robot=self.robot,
+            robot_tools=self._robot_tools,
+            log=self._log,
+            motion=self._motion,
+        )
 
     def moves_arm_call(self, name: str) -> bool:
         if name in MOVING_ROBOT_TOOLS:
