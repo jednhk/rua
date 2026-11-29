@@ -83,7 +83,8 @@ the root project environment is synced.
 
 ## Never commit
 
-`calibration/`, `models/`, `runs/`, `.env`, `robots/so101/` (fetched assets),
+`calibration/` (exception: `calibration/wrist_camera.json` for arm 5B7B008348 is committed on purpose,
+user decision; keep it in sync if you recalibrate), `models/`, `runs/`, `.env`, `robots/so101/` (fetched assets),
 `calibration/phone_invite.json` (holds a LiveKit token), or local arm profiles
 (`~/.config/rua/...`). All except the profiles are git-ignored; check `git status` anyway.
 

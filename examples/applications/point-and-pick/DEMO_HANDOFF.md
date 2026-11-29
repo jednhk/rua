@@ -44,7 +44,7 @@ These are git-ignored, so copy or fetch them before running `demo.sh` or the GUI
 | What | Where | How |
 |---|---|---|
 | SO-101 model files (URDF + meshes) | `robots/so101/` (repo root) | Copy from the wheel's station copy, e.g. `cp -R ~/.config/rua/station-5B7B008348/robots/so101/. robots/so101/`. Checksums must match `robots/so101-assets.toml`. Without them the GUI fails with `FileNotFoundError ... robot-soft-gripper-camera.urdf`. |
-| Wrist camera calibration | `calibration/wrist_camera.json` | Copy from the previous checkout (`demo.sh` refuses to start without it). |
+| Wrist camera calibration | `calibration/wrist_camera.json` | **Committed** for arm 5B7B008348 (user decision, 2026-11-29); other arms need their own (`demo.sh` refuses to start without it). |
 | Hand model | `models/hand_landmarker.task` | `demo.sh` downloads it if missing. |
 | Overhead iPhone calibration | `calibration/phone_homography.json` | Type `calibrate` in the demo with the ChArUco board visible to both cameras. Redo it if the phone moves. |
 | Saved phone link | `calibration/phone_invite.json` | Made on first run; valid 7 days (fixed LiveKit room `rua-demo-scene`). |
