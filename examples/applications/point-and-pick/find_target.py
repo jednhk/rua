@@ -104,7 +104,7 @@ async def main(
     camera: Annotated[str, Parameter(help="Name of the station's wrist camera.")],
     provider: Annotated[
         Provider, Parameter(help="Vision model provider for the box.")
-    ] = "openai",
+    ] = "gemini",
     model: Annotated[
         str | None, Parameter(help="Model ID. Defaults to the provider's default.")
     ] = None,

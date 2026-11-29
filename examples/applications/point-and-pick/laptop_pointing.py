@@ -168,7 +168,7 @@ def main(
         TrackerKind,
         Parameter(name="--tracker", help="Box tracker for --track: vit or csrt."),
     ] = "vit",
-    provider: Annotated[Provider, Parameter(help="Vision model provider.")] = "openai",
+    provider: Annotated[Provider, Parameter(help="Vision model provider.")] = "gemini",
     model: Annotated[
         str | None, Parameter(help="Model ID. Defaults to the provider's default.")
     ] = None,

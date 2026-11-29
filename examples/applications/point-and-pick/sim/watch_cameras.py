@@ -58,7 +58,7 @@ def main(
     ] = DEFAULT_INTERVAL_S,
 ) -> None:
     load_environment()
-    finder = ObjectFinder("openai", None)
+    finder = ObjectFinder("gemini", None)
     cameras = [StationCamera(name) for name in CAMERAS]
     streams = [camera.frames() for camera in cameras]
     detectors = [HandDetector() for _ in CAMERAS]  # one each: MediaPipe wants

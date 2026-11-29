@@ -122,7 +122,7 @@ async def _run(scene_camera: str | None, agent_model: str) -> None:
                     arm,
                     WRIST_CAMERA,
                     WristCameraCalibration.load(HERE / "calibration/wrist_camera.json"),
-                    ObjectFinder("openai", None),
+                    ObjectFinder("gemini", None),
                 )
                 ctx.shared = shared
                 feeds = []
@@ -146,7 +146,6 @@ async def _run(scene_camera: str | None, agent_model: str) -> None:
                         ContextRead(shared),
                     ],
                     robot=RobotTools(station, lease, arm, [WRIST_CAMERA]),
-                    robot_tools={"stop"},
                     log=lambda line: print(f"[wrist] {line}"),
                 )
                 wrist_agent = AgentLoop(

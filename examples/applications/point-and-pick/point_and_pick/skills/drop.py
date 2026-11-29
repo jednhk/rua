@@ -22,8 +22,8 @@ default leaves room for it.
 import numpy as np
 from pydantic import Field
 
+from point_and_pick import grasp_pose
 from point_and_pick.grasp_pose import (
-    JAWS_FLIPPED,
     LIFT_M,
     STEP_M,
     TILTS_DEG,
@@ -184,7 +184,9 @@ async def _plan_drop(
         for k in range(steps + 1)
     ]
     lift = release + np.array([0.0, 0.0, LIFT_M])
-    sides = (-1.0, 1.0) if JAWS_FLIPPED else (1.0, -1.0)  # camera on top first
+    sides = (
+        (-1.0, 1.0) if grasp_pose.JAWS_FLIPPED else (1.0, -1.0)
+    )  # camera on top first
     combos, requests, exact = [], [], []
     for tilt in TILTS_DEG[kind]:
         for side in sides:

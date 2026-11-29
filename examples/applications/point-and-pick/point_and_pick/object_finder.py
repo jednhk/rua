@@ -23,7 +23,10 @@ type Provider = Literal["openai", "gemini"]
 # listing. gpt-6.1-terra scored 0.92-0.97 at about $0.0044 (six times the cost)
 # for no clear gain. gpt-5.4-mini named the right object but its box overlapped
 # only 0.16, which is too loose to grasp from.
-DEFAULT_MODELS: dict[str, str] = {"openai": "gpt-6-luna", "gemini": "gemini-4-argon"}
+DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-4-hydrogen",
+    "openai": "gpt-6-luna",
+}
 
 INSTRUCTIONS = """\
 You see an image from a camera on a robot arm's wrist, looking down at a table.
@@ -391,7 +394,7 @@ class HandIntent:
 
 
 class ObjectFinder:
-    def __init__(self, provider: Provider, model: str | None = None) -> None:
+    def __init__(self, provider: Provider = "gemini", model: str | None = None) -> None:
         self.provider = provider
         self.model = model or DEFAULT_MODELS[provider]
 
@@ -624,7 +627,8 @@ class ObjectFinder:
                 model=self.model,
                 contents=[prompt],
                 config=types.GenerateContentConfig(
-                    system_instruction=QUESTION_INSTRUCTIONS
+                    system_instruction=QUESTION_INSTRUCTIONS,
+                    thinking_config=_gemini_thinking_low(self.model, types),
                 ),
             )
         return (response.text or "").strip()
@@ -727,9 +731,19 @@ class ObjectFinder:
                     system_instruction=instructions,
                     response_mime_type="application/json",
                     response_json_schema=schema,
+                    thinking_config=_gemini_thinking_low(self.model, types),
                 ),
             )
         return response.text or ""
+
+
+def _gemini_thinking_low(model: str, types_mod: object) -> object | None:
+    if model.startswith("gemini-4"):
+        thinking_cls = getattr(types_mod, "ThinkingConfig", None)
+        level_cls = getattr(types_mod, "ThinkingLevel", None)
+        if thinking_cls is not None and level_cls is not None:
+            return thinking_cls(thinking_level=level_cls.LOW)
+    return None
 
 
 HAND_CLOSE_UP_MIN_PX = 640

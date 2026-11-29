@@ -17,7 +17,7 @@ tracker from that answer.
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,7 +26,7 @@ from numpy.typing import NDArray
 from hebbian_rua import StationClient
 from point_and_pick.camera_intrinsics import fit_to_size
 from point_and_pick.object_tracker import DEFAULT_MODEL, BoxTracker, TrackState
-from point_and_pick.station_frames import decode_jpeg
+from point_and_pick.station_frames import camera_jpeg_with_retry, decode_jpeg
 
 MIN_CONFIDENCE = 0.4
 FRAME_EVERY_S = 0.02
@@ -100,29 +100,34 @@ class WristTracker:
         self.stats.tracked += 1
         return state.box
 
+    async def feed(self, image: NDArray[np.uint8], captured_unix_s: float) -> None:
+        """Update the tracker from an already-fetched wrist frame (avoids a
+        duplicate station camera request when a live GUI is already polling)."""
+        if self.label is None or not self._tracker.tracking:
+            return
+        async with self._lock:
+            if self._tracker.tracking:
+                if self._image_size is not None:
+                    image = fit_to_size(image, *self._image_size)
+                self.last = self._tracker.update(image)
+                self._sequence += 1
+                self.sample = TrackedSample(self.last, captured_unix_s, self._sequence)
+        if self.last is not None and self.last.lost:
+            self.stop()
+
     async def run(self) -> None:
         """Keep the tracker on the object through the arm's moves; until cancelled."""
         try:
             while True:
                 if self.label is not None and self._tracker.tracking:
-                    snapshot = await self._station.camera_jpeg(self._camera)
+                    snapshot = await camera_jpeg_with_retry(self._station, self._camera)
                     image = decode_jpeg(snapshot.jpeg)
-                    async with self._lock:
-                        if self._tracker.tracking:
-                            if self._image_size is not None:
-                                image = fit_to_size(image, *self._image_size)
-                            self.last = self._tracker.update(image)
-                            self._sequence += 1
-                            captured = (
-                                snapshot.captured_at_unix_ns / 1e9
-                                if snapshot.captured_at_unix_ns is not None
-                                else snapshot.retrieved_between_unix_seconds[0]
-                            )
-                            self.sample = TrackedSample(
-                                self.last, captured, self._sequence
-                            )
-                    if self.last is not None and self.last.lost:
-                        self.stop()
+                    captured = (
+                        snapshot.captured_at_unix_ns / 1e9
+                        if snapshot.captured_at_unix_ns is not None
+                        else snapshot.retrieved_between_unix_seconds[0]
+                    )
+                    await self.feed(image, captured)
                 await asyncio.sleep(FRAME_EVERY_S)
         except asyncio.CancelledError:
             raise
@@ -131,7 +136,7 @@ class WristTracker:
             raise
 
     @contextlib.asynccontextmanager
-    async def running(self) -> AsyncIterator["WristTracker"]:
+    async def running(self) -> AsyncGenerator["WristTracker"]:
         """Run the background loop for the duration of a `with` block."""
         task = asyncio.create_task(self.run())
         try:

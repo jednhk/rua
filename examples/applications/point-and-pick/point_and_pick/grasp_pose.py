@@ -95,6 +95,15 @@ simulator's profile has 1.5; arm 5B7B008348 runs -0.121 to -2.026 rad, so
 POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905 there. With 1.5 on that arm every
 opening was ~27% wider than planned, and a "centred" gap sat 6-8 mm towards
 the moving jaw."""
+
+
+def configure_gripper(*, jaws_flipped: bool, open_angle_rad: float) -> None:
+    """Apply runtime gripper geometry for the active arm (simulator vs real)."""
+    global JAWS_FLIPPED, OPEN_ANGLE_RAD
+    JAWS_FLIPPED = jaws_flipped
+    OPEN_ANGLE_RAD = open_angle_rad
+
+
 OPEN_MARGIN_M = 0.012
 """Room left on the moving jaw's side on the way in."""
 MIN_OPENING = 0.3

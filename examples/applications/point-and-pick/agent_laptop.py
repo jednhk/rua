@@ -41,10 +41,8 @@ def main(
     hfov_deg: Annotated[
         float, Parameter(help="The camera's horizontal field of view, in degrees.")
     ] = TYPICAL_HORIZONTAL_FOV_DEG,
-    agent_model: Annotated[str, Parameter(help="The agent's model (OpenAI).")] = (
-        DEFAULT_MODEL
-    ),
-    provider: Annotated[Provider, Parameter(help="Vision model provider.")] = "openai",
+    agent_model: Annotated[str, Parameter(help="The agent's model.")] = (DEFAULT_MODEL),
+    provider: Annotated[Provider, Parameter(help="Vision model provider.")] = "gemini",
     model: Annotated[
         str | None, Parameter(help="Vision model ID. Defaults to the provider's.")
     ] = None,

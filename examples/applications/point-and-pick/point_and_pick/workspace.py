@@ -32,6 +32,11 @@ from hebbian_rua.client.contract.station_api import (
     PreviewPose,
     ProjectedPoseOutcome,
 )
+from point_and_pick.arm_config import (
+    ArmProfileConfig,
+    config_path_for,
+    mode_for_camera,
+)
 from point_and_pick.camera_intrinsics import project_points
 from point_and_pick.kinematics import ArmKinematics
 from point_and_pick.object_finder import ViewObject
@@ -49,6 +54,24 @@ from point_and_pick.skills.look import pan_to_face
 from point_and_pick.station_frames import PosedFrame
 
 SURVEY_FILE = Path(__file__).resolve().parents[1] / "calibration" / "survey_pose.json"
+
+
+def survey_file_for(camera: str) -> Path:
+    """Keep real-arm (`wrist`) and simulator (`sim_wrist`) survey poses separate,
+    since real calibrated joint limits can differ from the simulator's URDF."""
+    if camera == "wrist":
+        return SURVEY_FILE
+    safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in camera)
+    return SURVEY_FILE.with_name(f"survey_pose_{safe}.json")
+
+
+def _within_urdf_limits(kinematics: ArmKinematics, joints: list[float]) -> bool:
+    if len(joints) != len(kinematics.lower):
+        return False
+    arr = np.asarray(joints, float)
+    return bool(np.all(arr >= kinematics.lower) and np.all(arr <= kinematics.upper))
+
+
 SWEEP_DEG = (-80.0, -40.0, 0.0, 40.0, 80.0)
 """Base turns for the survey photos (+ = the robot's left). The wrist camera
 sees ~66 deg across, so these overlap by about 25 deg and cover the front 180."""
@@ -152,11 +175,18 @@ def with_turn(
     return result
 
 
-async def survey_pose(ctx: ArmContext) -> list[float] | str:
-    """The survey pose's joints (straight ahead), from the file or found now."""
-    if SURVEY_FILE.exists():
-        return [float(v) for v in json.loads(SURVEY_FILE.read_text())["joints"]]
+async def survey_pose(ctx: ArmContext, *, refresh: bool = False) -> list[float] | str:
+    """The survey pose's joints (straight ahead), from the mode config or found now."""
     kinematics = await ctx.kinematics()
+    mode = mode_for_camera(ctx.camera)
+    cfg_path = config_path_for(mode)
+    legacy_path = survey_file_for(ctx.camera)
+    if not refresh:
+        saved = _load_saved_survey(cfg_path, legacy_path)
+        if saved is not None and (
+            mode != "sim" or _within_urdf_limits(kinematics, saved)
+        ):
+            return saved
     candidates, details = [], {}
     for reach, height, aim_x, yaw in product(REACH_M, HEIGHT_M, AIM_AT_M, JAW_YAWS_RAD):
         position = np.array([PAN_AXIS_XY_M[0] + reach, 0.0, height])
@@ -200,41 +230,70 @@ async def survey_pose(ctx: ArmContext) -> list[float] | str:
         return "no reachable high pose looks down at the table with an upright image"
     joints = best[1]
     straight = with_turn(kinematics, joints, 0.0) or joints
-    SURVEY_FILE.parent.mkdir(exist_ok=True)
-    SURVEY_FILE.write_text(json.dumps({"joints": straight}, indent=2))
+    _save_survey(cfg_path, legacy_path, straight)
     return straight
+
+
+def _load_saved_survey(cfg_path: Path, legacy_path: Path) -> list[float] | None:
+    if cfg_path.exists():
+        cfg = ArmProfileConfig.load(cfg_path)
+        if cfg.survey_pose is not None:
+            return cfg.survey_pose
+    if legacy_path.exists():
+        return [float(v) for v in json.loads(legacy_path.read_text())["joints"]]
+    return None
+
+
+def _save_survey(cfg_path: Path, legacy_path: Path, joints: list[float]) -> None:
+    if cfg_path.exists():
+        cfg = ArmProfileConfig.load(cfg_path)
+        cfg.survey_pose = [float(v) for v in joints]
+        cfg.save(cfg_path)
+        return
+    legacy_path.parent.mkdir(exist_ok=True)
+    legacy_path.write_text(json.dumps({"joints": joints}, indent=2))
 
 
 async def go_observe(ctx: ArmContext, angle_deg: float) -> SkillResult | None:
     """Go to the observe pose turned to `angle_deg` (+ = the robot's left):
     the observe pose with only the shoulder pan changed. None when there."""
-    survey = await survey_pose(ctx)
-    if isinstance(survey, str):
-        return SkillResult.error(survey)
     kinematics = await ctx.kinematics()
-    target = with_turn(kinematics, survey, angle_deg)
-    if target is None:
-        return SkillResult.error(
-            f"a {angle_deg:+.0f} deg turn is past the base's limits"
+    for attempt in range(2):
+        survey = await survey_pose(ctx, refresh=attempt == 1)
+        if isinstance(survey, str):
+            return SkillResult.error(survey)
+        target = with_turn(kinematics, survey, angle_deg)
+        if target is None:
+            return SkillResult.error(
+                f"a {angle_deg:+.0f} deg turn is past the base's limits"
+            )
+        failed = await ctx.clear_of_table()
+        if failed is not None:
+            return failed
+        current = np.array(await ctx.joints())
+        lowest = min(
+            float(
+                kinematics.world_from_tool(
+                    current + k / 30 * (np.array(target) - current)
+                )[2, 3]
+            )
+            for k in range(31)
         )
-    failed = await ctx.clear_of_table()
-    if failed is not None:
-        return failed
-    current = np.array(await ctx.joints())
-    lowest = min(
-        float(
-            kinematics.world_from_tool(current + k / 30 * (np.array(target) - current))[
-                2, 3
-            ]
-        )
-        for k in range(31)
-    )
-    if lowest < PATH_MIN_Z_M:
-        return SkillResult.error(
-            f"the way up would take the fingertips to {lowest * 1000:.0f} mm",
-            hint="raise the arm first",
-        )
-    return await ctx.travel(target)
+        if lowest < PATH_MIN_Z_M:
+            return SkillResult.error(
+                f"the way up would take the fingertips to {lowest * 1000:.0f} mm",
+                hint="raise the arm first",
+            )
+        moved = await ctx.travel(target)
+        if (
+            moved is not None
+            and attempt == 0
+            and "invalid_target" in moved.text
+            and "is outside" in moved.text
+        ):
+            continue
+        return moved
+    return None
 
 
 async def go_high(ctx: ArmContext, keep_turn: bool = True) -> SkillResult | None:

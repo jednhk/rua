@@ -25,6 +25,14 @@ CONTEXT_FILE = Path(__file__).resolve().parents[1] / "runs" / "shared_context.js
 Source = Literal["wrist", "scene"]
 
 
+def context_file_for(mode: str) -> Path:
+    """Keep simulator and real-arm workspace memories in separate files."""
+    if mode == "real":
+        return CONTEXT_FILE
+    safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in mode)
+    return CONTEXT_FILE.with_name(f"shared_context_{safe}.json")
+
+
 @dataclass(frozen=True)
 class ContextItem:
     label: str
@@ -57,6 +65,11 @@ class SharedContext:
     def update(self, source: Source, items: list[ContextItem]) -> None:
         """Replace everything `source` reported before with `items`."""
         self.items = [i for i in self.items if i.source != source] + items
+        self.save()
+
+    def clear(self) -> None:
+        """Forget all remembered items for this context file."""
+        self.items = []
         self.save()
 
     def age_s(self, source: Source) -> float | None:

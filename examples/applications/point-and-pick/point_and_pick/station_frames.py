@@ -4,6 +4,7 @@ The station does not time-synchronize camera frames with arm state, so a frame
 is only paired with a pose when the arm did not move while the frame was taken.
 """
 
+import asyncio
 from dataclasses import dataclass
 
 import cv2
@@ -12,6 +13,7 @@ from numpy.typing import NDArray
 
 from hebbian_rua import StationClient
 from hebbian_rua.client.contract.station_api import ArmState
+from hebbian_rua.client.station_types import CameraJpeg
 from point_and_pick.rigid_transforms import (
     Matrix4,
     make_transform,
@@ -20,6 +22,23 @@ from point_and_pick.rigid_transforms import (
 
 STILL_JOINT_TOLERANCE_RAD = 0.003
 """Largest joint change (about 0.17 degrees) allowed while one frame is taken."""
+CAMERA_BUSY_RETRIES = 5
+CAMERA_BUSY_RETRY_S = 0.04
+
+
+async def camera_jpeg_with_retry(station: StationClient, camera: str) -> CameraJpeg:
+    """Fetch a camera snapshot, retrying brief 503 forwarding contention."""
+    for attempt in range(CAMERA_BUSY_RETRIES):
+        try:
+            return await station.camera_jpeg(camera)
+        except Exception as error:
+            if attempt + 1 < CAMERA_BUSY_RETRIES and "Camera forwarding is busy" in str(
+                error
+            ):
+                await asyncio.sleep(CAMERA_BUSY_RETRY_S * (attempt + 1))
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 
 @dataclass(frozen=True)
@@ -48,13 +67,13 @@ def decode_jpeg(jpeg: bytes) -> NDArray[np.uint8]:
     image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("The camera returned bytes that are not a JPEG image")
-    return image
+    return np.asarray(image, dtype=np.uint8)
 
 
 async def grab_frame(
     station: StationClient, camera: str
 ) -> tuple[bytes, NDArray[np.uint8]]:
-    jpeg = (await station.camera_jpeg(camera)).jpeg
+    jpeg = (await camera_jpeg_with_retry(station, camera)).jpeg
     return jpeg, decode_jpeg(jpeg)
 
 
@@ -81,7 +100,7 @@ async def grab_posed_frame(
     arm was already still at `captured_unix_s` (see AutoCapture).
     """
     before = await station.arm(arm).state()
-    snapshot = await station.camera_jpeg(camera)
+    snapshot = await camera_jpeg_with_retry(station, camera)
     after = await station.arm(arm).state()
 
     tool = tool_pose_of(after)

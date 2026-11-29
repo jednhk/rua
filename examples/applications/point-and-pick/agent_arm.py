@@ -48,7 +48,7 @@ from point_and_pick.object_finder import ObjectFinder, Provider
 from point_and_pick.object_tracker import DEFAULT_MODEL as TRACKER_MODEL
 from point_and_pick.scene_camera import SceneCamera, SceneSource
 from point_and_pick.scene_watcher import SceneWatcher, draw_memory
-from point_and_pick.shared_context import SharedContext
+from point_and_pick.shared_context import SharedContext, context_file_for
 from point_and_pick.skills.agent_loop import DEFAULT_MODEL, AgentLoop
 from point_and_pick.skills.arm import ArmContext
 from point_and_pick.skills.context_get import ContextGet
@@ -116,10 +116,8 @@ def main(
     watch: Annotated[
         bool, Parameter(help="Show the scene and wrist cameras in a window.")
     ] = False,
-    agent_model: Annotated[str, Parameter(help="The agent's model (OpenAI).")] = (
-        DEFAULT_MODEL
-    ),
-    provider: Annotated[Provider, Parameter(help="Vision model provider.")] = "openai",
+    agent_model: Annotated[str, Parameter(help="The agent's model.")] = (DEFAULT_MODEL),
+    provider: Annotated[Provider, Parameter(help="Vision model provider.")] = "gemini",
     model: Annotated[
         str | None, Parameter(help="Vision model ID. Defaults to the provider's.")
     ] = None,
@@ -158,7 +156,9 @@ async def _run(
             ) as lease:
                 await power_on(station, arm)
                 ctx = ArmContext(station, lease, arm, camera, calibration, finder)
-                ctx.shared = SharedContext.load()  # what was seen where, by angle
+                ctx.shared = SharedContext.load(
+                    context_file_for("sim" if camera.startswith("sim_") else "real")
+                )  # what was seen where, by angle
                 ctx.motion_log = print
                 if TRACKER_MODEL.is_file():
                     # Between steps the tracker answers "where is it" while it
@@ -205,13 +205,20 @@ async def _run(
                     )
                 if watch:
                     _background(_show_views(ctx, scene), "camera window")
+                robot_tools = RobotTools(station, lease, arm, [camera])
+                robot_context = await robot_tools.context()
                 router = SkillRouter(
                     skills,
-                    robot=RobotTools(station, lease, arm, [camera]),
-                    robot_tools={"stop"},
+                    robot=robot_tools,
                     log=print,
                 )
-                agent = AgentLoop(router, model=agent_model)
+                agent = AgentLoop(
+                    router,
+                    model=agent_model,
+                    instructions=AgentLoop(router, model=agent_model).instructions
+                    + "\nRobot context: "
+                    + json.dumps(robot_context),
+                )
                 print("Type a request and press Enter. Ctrl+C to quit.")
                 while True:
                     request = (await asyncio.to_thread(input, "> ")).strip()

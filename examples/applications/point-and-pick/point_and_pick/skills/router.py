@@ -19,8 +19,21 @@ from hebbian_rua import RobotToolCall, RobotToolResult, RobotTools, RobotToolSpe
 from hebbian_rua.client.llm.types import RobotObservation
 from point_and_pick.skills.base import Skill, SkillResult
 
-DEFAULT_ROBOT_TOOLS = frozenset({"observe", "preview_pose", "stop"})
-"""RUA tools offered alongside the skills: look, check a pose, stop."""
+DEFAULT_ROBOT_TOOLS = frozenset(
+    {
+        "action_sequence",
+        "preview_pose",
+        "move_arms",
+        "set_arm_gripper",
+        "observe",
+        "stop",
+    }
+)
+"""Direct Hebbian SDK tools offered alongside the Point and Pick skills."""
+
+MOVING_ROBOT_TOOLS = frozenset(
+    {"action_sequence", "move_arms", "set_arm_gripper", "rehome"}
+)
 
 
 class SkillRouter:
@@ -40,6 +53,12 @@ class SkillRouter:
         self._motion = asyncio.Lock()
         self._log = log
 
+    def moves_arm_call(self, name: str) -> bool:
+        if name in MOVING_ROBOT_TOOLS:
+            return True
+        skill = self._skills.get(name)
+        return bool(skill is not None and skill.moves_arm)
+
     def motion_lock(self) -> asyncio.Lock:
         """The lock moving skills hold, for code that moves the arm between
         agent requests."""
@@ -57,7 +76,15 @@ class SkillRouter:
     async def observe(self) -> RobotObservation:
         if self.robot is None:
             return RobotObservation(text="No robot connected.", data=None)
-        return await self.robot.observe()
+        for attempt in range(5):
+            try:
+                return await self.robot.observe()
+            except Exception as error:
+                if attempt < 4 and "Camera forwarding is busy" in str(error):
+                    await asyncio.sleep(0.04 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("unreachable")
 
     async def execute(
         self,
@@ -81,8 +108,8 @@ class SkillRouter:
             if call.name in self._skills:
                 result = _result(call, await self._run_skill(call))
             elif call.name in self._robot_tools and self.robot is not None:
-                (result,) = await self.robot.execute(
-                    [call],
+                result = await self._run_robot_tool(
+                    call,
                     expected_revision=expected_revision,
                     expected_revisions=expected_revisions,
                 )
@@ -97,6 +124,29 @@ class SkillRouter:
             halted = halted or result.halt or result.interrupted or result.is_error
             results.append(result)
         return results
+
+    async def _run_robot_tool(
+        self,
+        call: RobotToolCall,
+        *,
+        expected_revision: int | None,
+        expected_revisions: Mapping[str, int] | None,
+    ) -> RobotToolResult:
+        assert self.robot is not None
+        if call.name in MOVING_ROBOT_TOOLS:
+            async with self._motion:
+                (result,) = await self.robot.execute(
+                    [call],
+                    expected_revision=expected_revision,
+                    expected_revisions=expected_revisions,
+                )
+                return result
+        (result,) = await self.robot.execute(
+            [call],
+            expected_revision=expected_revision,
+            expected_revisions=expected_revisions,
+        )
+        return result
 
     async def _run_skill(self, call: RobotToolCall) -> SkillResult:
         skill = self._skills[call.name]

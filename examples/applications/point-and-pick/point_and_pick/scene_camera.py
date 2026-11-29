@@ -17,9 +17,10 @@ the scene camera only gives directions.
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -39,26 +40,30 @@ class SceneCamera:
     """`tool_from_camera` holds world_from_camera; use with FIXED_POSE."""
 
     @classmethod
-    def load(cls, name: str, path: Path) -> "SceneCamera | None":
-        """The calibration in `path`, or None if it has no pose in the robot frame."""
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text())
+    def from_dict(cls, name: str, data: Mapping[str, Any]) -> "SceneCamera | None":
+        """Parse a scene camera calibration dict, or None if no robot-frame pose."""
         if "world_from_camera" not in data:
             return None
         return cls(
             name=name,
             calibration=WristCameraCalibration(
-                camera=data.get("camera", name),
+                camera=str(data.get("camera", name)),
                 intrinsics=CameraIntrinsics(
-                    image_width=data["image_width"],
-                    image_height=data["image_height"],
+                    image_width=int(data["image_width"]),
+                    image_height=int(data["image_height"]),
                     camera_matrix=np.array(data["camera_matrix"], dtype=float),
                     distortion=np.array(data["distortion"], dtype=float),
                 ),
                 tool_from_camera=np.array(data["world_from_camera"], dtype=float),
             ),
         )
+
+    @classmethod
+    def load(cls, name: str, path: Path) -> "SceneCamera | None":
+        """The calibration in `path`, or None if it has no pose in the robot frame."""
+        if not path.exists():
+            return None
+        return cls.from_dict(name, json.loads(path.read_text()))
 
     def ray(self, pixel: tuple[float, float]) -> tuple[np.ndarray, np.ndarray]:
         return self.calibration.pixel_ray_in_world(FIXED_POSE, pixel)

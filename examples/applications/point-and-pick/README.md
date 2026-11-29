@@ -15,6 +15,7 @@ scene camera and objects, for the same steps ([SOP.md section 3a](SOP.md)).
 
 | Part | Status | Script |
 | --- | --- | --- |
+| Unified web GUI (sim & real auto-detect, launcher, live cameras, telemetry, workspace context, wrist/scene agents, STOP) | Works with both MuJoCo simulator and real SO-101 | `gui.py` |
 | One command: station (real arm or simulator), scene + wrist views, agent prompt | Works in the simulator; the real-arm path is untested | `./run.sh` |
 | Wrist-camera calibration (lens and mount on the gripper) | Calibrated on the real arm; lens fit 0.34 px, board agreement 10.8 mm | `calibrate_wrist_camera.py` |
 | Scene-camera calibration (a phone over LiveKit or a webcam, placed in the robot frame) | Phone `phone_scene` calibrated on the real arm; placement spread 16 mm / 2.8 deg | `calibrate_scene_camera.py` |
@@ -594,6 +595,8 @@ Run it:
 | `point_and_pick/object_finder.py` | Vision-model box: one marked image, or the first object along a line across photos |
 | `point_and_pick/joint_stream.py` | Joint stream with keepalive; always stops on exit |
 | `run.sh` | One command: real arm or simulator, views, agent prompt |
+| `gui.py` | Unified web GUI (`http://127.0.0.1:8795/`) for both simulator and real SO-101 |
+| `point_and_pick/gui_runtime.py`, `gui_server.py`, `gui_static/index.html` | Auto-detecting sim/real GUI runtime, stdlib async HTTP/SSE/MJPEG server, and browser console |
 | `agent_arm.py`, `agent_laptop.py` | The agent on the arm (typed requests, `--scene-camera`, `--watch`) or the laptop camera |
 | `point_and_pick/skills/` | Skills (`base`), the router joining them with RUA tools, events, the agent loop, `context_get`, arm skills (`arm`, `motion`), picks (`grasp`) |
 | `point_and_pick/grasp_pose.py` | Station-checked grasp poses: approach, press, lift; the gripper's measured geometry |

@@ -142,7 +142,7 @@ async def arm_session(requested_arm: str | None) -> AsyncIterator[ArmContext]:
                 await ask("Press Enter to power the arm (it holds its pose)... ")
                 await power_on(station, arm)
                 yield ArmContext(
-                    station, lease, arm, CAMERA, calibration, ObjectFinder("openai")
+                    station, lease, arm, CAMERA, calibration, ObjectFinder("gemini")
                 )
         finally:
             await station.arm(arm).stop()

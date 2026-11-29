@@ -66,22 +66,24 @@ cargo run --locked -p hebbian-rua-cli -- phone-invite scene   # link for the pho
 # a pick (look_at, dry run, real run; parks out of the phone's view first):
 POINT_AND_PICK_JAWS_FLIPPED=1 POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905 PYTHONPATH=. uv run --project ../../python --no-sync \
     python runs/tools/real_pick.py top "red tape roll on the checkerboard paper" --run
-# live phone | wrist window:
-PYTHONPATH=. uv run --project ../../python --no-sync python runs/tools/view.py
-# dashboard: direct USB wrist only, tracking box, agent log below:
-POINT_AND_PICK_JAWS_FLIPPED=1 POINT_AND_PICK_GRIPPER_RANGE_RAD=1.905 PYTHONPATH=. uv run --project ../../python --no-sync \
-    python runs/tools/live_arm.py
+# unified web GUI (auto-detects sim vs real, or launch either from the UI):
+uv run --project ../../python --no-sync python gui.py
+# or launch directly into simulator or real arm:
+uv run --project ../../python --no-sync python gui.py --mode sim
+uv run --project ../../python --no-sync python gui.py --mode real
 ```
 
 `runs/` is git-ignored: `runs/tools/real_pick.py` (writes the full result to
-`runs/tools/last_pick.json` and camera images beside it) and
-`runs/tools/view.py` are local helpers. The newer `runs/tools/live_arm.py` opens
-a wrist-only dashboard with a scrollable agent log below the USB feed, a request
-field and a Stop button (also Esc). It uses the existing skill router and
-`gpt-6-luna` agent; local records are `live_agent.log`, `live_state.json` and
-`live_wrist.jpg` beside the script. The user disconnected the scene camera;
-the dashboard no longer reads or requires it. Closing stops
-motion but leaves torque on to support the arm.
+`runs/tools/last_pick.json` and camera images beside it) is a local helper.
+The unified web GUI (`gui.py`, `http://127.0.0.1:8795/`) replaces the old
+`runs/tools/live_arm.py`, `runs/tools/reload_dashboard.py`, and
+`runs/tools/view.py`. It attaches to an already-running station (auto-detecting
+simulator `sim_wrist` vs real arm `wrist`, calibrations, and gripper geometry)
+or launches `sim/start_sim.sh` / `sop/start_station.sh` directly, shows live
+camera streams with tracker overlays, arm telemetry, shared workspace context,
+agent console (wrist + optional scene agent), and an always-reachable Stop
+button (`Esc`). Closing stops motion and leaves real-arm torque on to support
+the arm.
 Stop: `cargo run -p hebbian-rua-cli -- stop`.
 
 ## Things that will bite you

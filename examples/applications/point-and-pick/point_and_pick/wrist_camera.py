@@ -1,8 +1,10 @@
 """The saved wrist-camera calibration and the geometry later steps use it for."""
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -75,16 +77,19 @@ class WristCameraCalibration:
         path.write_text(json.dumps(data, indent=2))
 
     @classmethod
-    def load(cls, path: Path) -> "WristCameraCalibration":
-        data = json.loads(path.read_text())
+    def from_dict(cls, data: Mapping[str, Any]) -> "WristCameraCalibration":
         return cls(
-            camera=data["camera"],
+            camera=str(data["camera"]),
             intrinsics=CameraIntrinsics(
-                image_width=data["image_width"],
-                image_height=data["image_height"],
-                camera_matrix=np.array(data["camera_matrix"]),
-                distortion=np.array(data["distortion"]),
+                image_width=int(data["image_width"]),
+                image_height=int(data["image_height"]),
+                camera_matrix=np.array(data["camera_matrix"], dtype=float),
+                distortion=np.array(data["distortion"], dtype=float),
             ),
-            tool_from_camera=np.array(data["tool_from_camera"]),
-            quality=data.get("quality", {}),
+            tool_from_camera=np.array(data["tool_from_camera"], dtype=float),
+            quality=dict(data.get("quality", {})),
         )
+
+    @classmethod
+    def load(cls, path: Path) -> "WristCameraCalibration":
+        return cls.from_dict(json.loads(path.read_text()))

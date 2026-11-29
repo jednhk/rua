@@ -97,39 +97,49 @@ def main(socket_directory: Path) -> None:
 
     wrist = scene_name(arm, WRIST_CAMERA_NAME)
     tool_from_camera = np.linalg.inv(tool) @ world_from_camera(data, wrist)
+    wrist_data = {
+        "camera": "wrist (simulated)",
+        "image_width": FRAME_WIDTH,
+        "image_height": FRAME_HEIGHT,
+        "camera_matrix": intrinsics(model, wrist),
+        "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+        "tool_from_camera": tool_from_camera.tolist(),
+        "quality": {"source": "exact, from the MuJoCo model"},
+    }
+    scene_data = {
+        "camera": "scene (simulated)",
+        "image_width": FRAME_WIDTH,
+        "image_height": FRAME_HEIGHT,
+        "camera_matrix": intrinsics(model, SCENE_CAMERA),
+        "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+        "world_from_camera": world_from_camera(data, SCENE_CAMERA).tolist(),
+    }
     CALIBRATION.mkdir(exist_ok=True)
-    (CALIBRATION / "sim_wrist_camera.json").write_text(
-        json.dumps(
-            {
-                "camera": "wrist (simulated)",
-                "image_width": FRAME_WIDTH,
-                "image_height": FRAME_HEIGHT,
-                "camera_matrix": intrinsics(model, wrist),
-                "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
-                "tool_from_camera": tool_from_camera.tolist(),
-                "quality": {"source": "exact, from the MuJoCo model"},
-            },
-            indent=2,
-        )
-    )
-    (CALIBRATION / "sim_scene_camera.json").write_text(
-        json.dumps(
-            {
-                "camera": "scene (simulated)",
-                "image_width": FRAME_WIDTH,
-                "image_height": FRAME_HEIGHT,
-                "camera_matrix": intrinsics(model, SCENE_CAMERA),
-                "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
-                "world_from_camera": world_from_camera(data, SCENE_CAMERA).tolist(),
-            },
-            indent=2,
-        )
-    )
+    (CALIBRATION / "sim_wrist_camera.json").write_text(json.dumps(wrist_data, indent=2))
+    (CALIBRATION / "sim_scene_camera.json").write_text(json.dumps(scene_data, indent=2))
+    sim_config_path = CALIBRATION / "sim_config.json"
+    existing_survey = None
+    if sim_config_path.exists():
+        existing_survey = json.loads(sim_config_path.read_text()).get("survey_pose")
+    sim_config = {
+        "mode": "sim",
+        "arm_serial": None,
+        "cameras": {
+            "wrist": "sim_wrist",
+            "scene": "sim_scene",
+            "extra": ["sim_overview"],
+        },
+        "gripper": {"jaws_flipped": False, "range_rad": 1.5},
+        "phone_search_locked": False,
+        "survey_pose": existing_survey,
+        "wrist_calibration": wrist_data,
+        "scene_calibration": scene_data,
+    }
+    sim_config_path.write_text(json.dumps(sim_config, indent=2) + "\n")
     offset = np.round(tool_from_camera[:3, 3] * 1000).astype(int).tolist()
     print(
-        f"Wrote {CALIBRATION}/sim_wrist_camera.json (camera {offset} mm from the tool)"
+        f"Wrote {sim_config_path} (camera {offset} mm from the tool) and legacy sim_*_camera.json"
     )
-    print(f"Wrote {CALIBRATION}/sim_scene_camera.json")
 
 
 if __name__ == "__main__":
