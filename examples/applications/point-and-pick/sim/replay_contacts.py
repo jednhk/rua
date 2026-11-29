@@ -38,7 +38,7 @@ sys.path.insert(0, str(FIXTURE))
 sys.path.insert(0, str(HERE))
 
 import cyclopts  # noqa: E402
-from arm_config import ArmConfig, load_station_arms  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
+from arm_config import ArmConfig, load_station_arms  # noqa: E402  # ty: ignore[missing-module-member] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 from mujoco_runtime import mujoco  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 from run_sim import OBJECTS_FILE, settings_for  # noqa: E402
 from scene import build_scene, scene_name  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
