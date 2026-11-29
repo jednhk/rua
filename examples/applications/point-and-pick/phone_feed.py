@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 
 PHONE_PAGE = "https://hebbian-robotics.github.io/livekit-cameras/"
+ROOM = os.environ.get("PHONE_ROOM", "rua-demo-scene")  # fixed, so the phone link stays the same
+INVITE_DAYS = 7
 
 
 class PhoneFeed:
@@ -27,7 +29,7 @@ class PhoneFeed:
         self.url = os.environ["LIVEKIT_URL"].strip()
         self.key = os.environ["LIVEKIT_API_KEY"].strip()
         self.secret = os.environ["LIVEKIT_API_SECRET"].strip()
-        self.room_name = f"rua-demo-{uuid.uuid4().hex[:8]}"
+        self.room_name = ROOM
         self.camera = f"phone_{label}"
         self.latest: np.ndarray | None = None
         self.latest_at = 0.0
@@ -40,11 +42,22 @@ class PhoneFeed:
 
         grants = api.VideoGrants(room_join=True, room=self.room_name, can_publish=publish, can_subscribe=not publish)
         return (api.AccessToken(self.key, self.secret).with_identity(identity).with_name(identity)
-                .with_grants(grants).with_ttl(__import__("datetime").timedelta(hours=2)).to_jwt())
+                .with_grants(grants).with_ttl(__import__("datetime").timedelta(days=INVITE_DAYS)).to_jwt())
 
-    def invite(self, out_dir: Path) -> str:
-        """Phone link + QR code (PNG, opened on screen). Returns the link."""
+    def invite(self, out_dir: Path) -> tuple[str, bool]:
+        """Phone link, reused across runs while it's valid (same room, 7-day token), so the phone
+        page can stay open. A QR code opens only when a new link is made. Returns (link, is_new)."""
+        import json
+
+        saved = out_dir / "phone_invite.json"
+        if saved.exists():
+            data = json.loads(saved.read_text())
+            if data.get("room") == self.room_name and data.get("url") == self.url and data.get("expires", 0) > time.time() + 3600:
+                return data["link"], False
         link = PHONE_PAGE + "#" + urllib.parse.urlencode({"url": self.url, "token": self._token(self.camera, True)})
+        out_dir.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({"room": self.room_name, "url": self.url, "link": link,
+                                     "expires": time.time() + INVITE_DAYS * 86400}))
         try:
             import qrcode
 
@@ -54,7 +67,7 @@ class PhoneFeed:
             subprocess.run(["open", str(path)], check=False)
         except Exception as error:  # noqa: BLE001 -- the link alone still works
             print(f"(no QR image: {error})")
-        return link
+        return link, True
 
     def viewer_link(self) -> str:
         """Watch-only link to the room on the same camera page (subscribe-only token)."""

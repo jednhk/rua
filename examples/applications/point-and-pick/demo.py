@@ -997,12 +997,13 @@ async def main() -> None:
 
                 try:
                     demo.phone = PhoneFeed("scene")
-                    link = demo.phone.invite(fp.HERE / "runs" / "demo")
+                    link, is_new = demo.phone.invite(fp.HERE / "calibration")
                     await demo.phone.start()
-                    print(f"\niPhone: scan the QR code that just opened (or open this link on the phone):\n{link}\n", flush=True)
-                    viewer = demo.phone.viewer_link()
-                    log(f"LiveKit room {demo.phone.room_name}; watch-only viewer opened in the browser")
-                    __import__("subprocess").run(["open", viewer], check=False)
+                    if is_new:
+                        print(f"\niPhone: scan the QR code that just opened (link valid 7 days, same every run):\n{link}\n", flush=True)
+                        __import__("subprocess").run(["open", demo.phone.viewer_link()], check=False)
+                    else:
+                        log(f"iPhone: same link as before (room {demo.phone.room_name}); keep the phone page open")
                 except Exception as error:  # noqa: BLE001 -- the demo still runs on the wrist camera alone
                     log(f"iPhone feed unavailable: {error}")
                     demo.phone = None
