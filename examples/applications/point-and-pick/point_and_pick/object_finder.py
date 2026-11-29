@@ -477,7 +477,7 @@ class ObjectFinder:
         if not data.get("found"):
             return FinderAnswer(None, "the model did not see it", seconds, raw)
         height, width = image_bgr.shape[:2]
-        found, reason = _parse_box(data, width, height)
+        found, reason = _parse_box(data, width, height, reject_finger=True)
         if found is not None and isinstance(data.get("lying_flat"), bool):
             found = replace(found, lying_flat=data["lying_flat"])
         return FinderAnswer(found, reason, seconds, raw)
@@ -835,7 +835,32 @@ def _parse(
     return found, "ok"
 
 
-def _parse_box(data: dict, width: int, height: int) -> tuple[FoundObject | None, str]:
+FINGER_REGION_1280 = (630, 460, 990, 720)
+"""Soft jaw region in a 1280x720 wrist frame (from mintie/fast_pick hardware measurements)."""
+MAX_FINGER_OVERLAP = 0.65
+
+
+def finger_overlap(
+    box_px: tuple[int, int, int, int], width: int = 1280, height: int = 720
+) -> float:
+    """Fraction of `box_px` area overlapping the wrist camera's fixed gripper jaw."""
+    sx, sy = width / 1280.0, height / 720.0
+    fx1, fy1, fx2, fy2 = (
+        FINGER_REGION_1280[0] * sx,
+        FINGER_REGION_1280[1] * sy,
+        FINGER_REGION_1280[2] * sx,
+        FINGER_REGION_1280[3] * sy,
+    )
+    x1, y1, x2, y2 = box_px
+    ix = max(0.0, min(float(x2), fx2) - max(float(x1), fx1))
+    iy = max(0.0, min(float(y2), fy2) - max(float(y1), fy1))
+    area = max(1.0, float((x2 - x1) * (y2 - y1)))
+    return (ix * iy) / area
+
+
+def _parse_box(
+    data: dict, width: int, height: int, *, reject_finger: bool = False
+) -> tuple[FoundObject | None, str]:
     box = data.get("box_2d", [])
     if len(box) != 4:
         return None, f"the model returned a malformed box: {box}"
@@ -846,4 +871,9 @@ def _parse_box(data: dict, width: int, height: int) -> tuple[FoundObject | None,
         return None, f"the box is too small or inverted: {box}"
     if (x2 - x1) * (y2 - y1) > 0.6 * width * height:
         return None, "the box covers most of the image; not a single object"
+    if (
+        reject_finger
+        and finger_overlap((x1, y1, x2, y2), width, height) > MAX_FINGER_OVERLAP
+    ):
+        return None, "the box covers the robot's own gripper finger"
     return FoundObject(label=str(data.get("label", "")), box_px=(x1, y1, x2, y2)), "ok"

@@ -31,7 +31,9 @@ from scipy.spatial.transform import Rotation
 HERE = Path(__file__).resolve().parent
 CHAIN = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
 FITTED = [1, 2, 3]  # lift, elbow, flex
-DEFAULT_URDF = Path.home() / ".config/rua/station-5B7B008348/robots/so101/robot-soft-gripper-camera.urdf"
+_LOCAL_MAC_URDF = Path.home() / ".config/rua/station-5B7B008348/robots/so101/robot-soft-gripper-camera.urdf"
+_REPO_URDF = HERE.parents[2] / "robots/so101/robot-soft-gripper-camera.urdf"
+DEFAULT_URDF = _LOCAL_MAC_URDF if _LOCAL_MAC_URDF.exists() else _REPO_URDF
 
 
 def transform(rotation: np.ndarray, translation) -> np.ndarray:

@@ -49,7 +49,7 @@ OBJECT_ABOVE_PALM_M = 0.025
 """Taking: grip this far above the palm's centre (an object resting on it)."""
 
 
-class _HandSkill(Skill[SkillInput]):
+class _HandSkill[Input: SkillInput](Skill[Input]):
     moves_arm = True
 
     def __init__(self, ctx: ArmContext) -> None:
@@ -64,13 +64,25 @@ class _HandSkill(Skill[SkillInput]):
             return failed
         if self._detector is None:
             self._detector = HandDetector(smooth=False)
-        found = find_palm(self._detector, await ctx.wrist_frame(), ctx.calibration)
-        if found is None:
-            return SkillResult.error(
-                "can't see a hand from the observe pose",
-                hint="hold the hand out, palm up, in front of the arm",
-            )
-        return found[1]
+        frame = await ctx.wrist_frame()
+        found = find_palm(self._detector, frame, ctx.calibration)
+        if found is not None:
+            return found[1]
+        # Top-down skin-contour fallback (ported from mintie/fast_pick) when
+        # MediaPipe misses an upturned palm viewed straight from above.
+        from point_and_pick.skills.demo_actions import HAND_PLANE_Z_M, skin_palm_px
+
+        skin_px = skin_palm_px(frame.image_bgr)
+        if skin_px is not None:
+            origin, direction = ctx.calibration.pixel_ray_in_world(frame.tool, skin_px)
+            if direction[2] < -1e-3:
+                t_hit = (HAND_PLANE_Z_M - origin[2]) / direction[2]
+                if 0.05 < t_hit < 0.80:
+                    return (origin + t_hit * direction).astype(np.float64)
+        return SkillResult.error(
+            "can't see a hand from the observe pose",
+            hint="hold the hand out, palm up, in front of the arm",
+        )
 
     async def _moves(self, joints: list[list[float]], stage: str) -> SkillResult | None:
         for target in joints:
@@ -85,7 +97,7 @@ class _HandSkill(Skill[SkillInput]):
         return None
 
 
-class PlaceOnHand(_HandSkill):
+class PlaceOnHand(_HandSkill[NoInput]):
     name = "place_on_hand"
     description = (
         "Place what the gripper holds on the person's hand: from the observe pose "
@@ -95,7 +107,7 @@ class PlaceOnHand(_HandSkill):
     )
     input_model = NoInput
 
-    async def run(self, args: SkillInput) -> SkillResult:
+    async def run(self, args: NoInput) -> SkillResult:
         ctx = self._ctx
         held = await _measured_opening(ctx)
         if held is None or held < HELD_MIN_OPENING:
@@ -141,7 +153,7 @@ class TakeInput(SkillInput):
     )
 
 
-class TakeFromHand(_HandSkill):
+class TakeFromHand(_HandSkill[TakeInput]):
     name = "take_from_hand"
     description = (
         "Take the object resting in the person's hand: from the observe pose find "
@@ -149,9 +161,9 @@ class TakeFromHand(_HandSkill):
         "gripper stops, lift and return to the observe pose. Needs the gripper "
         "empty and a hand in the wrist camera's view."
     )
-    input_model = TakeInput  # type: ignore[assignment]
+    input_model = TakeInput
 
-    async def run(self, args: TakeInput) -> SkillResult:  # type: ignore[override]
+    async def run(self, args: TakeInput) -> SkillResult:
         ctx = self._ctx
         held = await _measured_opening(ctx)
         if held is not None and held >= HELD_MIN_OPENING:

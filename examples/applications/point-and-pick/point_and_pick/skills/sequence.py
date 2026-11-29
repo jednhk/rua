@@ -113,6 +113,14 @@ SURVEY_RE = re.compile(
     r"^(?:what(?:'s|\s+is)\s+on\s+the\s+(?:table|desk)|survey(?:\s+the)?\s+(?:table|workspace))[.?!]*$",
     re.IGNORECASE,
 )
+HI_RE = re.compile(
+    r"^(?:(?:say\s+)?(?:hi|hello|hey)|wave(?:\s+(?:hi|hello))?)[.?!]*$",
+    re.IGNORECASE,
+)
+POINT_RE = re.compile(
+    r"^(?:please\s+)?(?:which(?:\s+one)?\s+is|where(?:'s|\s+is)|point\s+(?:at|to))\s+(?P<pick>.+?)[.?!]*$",
+    re.IGNORECASE,
+)
 SIDE_SUFFIX_RE = re.compile(
     r"\s+from\s+(?:the\s+)?(?P<kind>top|above|side)$", re.IGNORECASE
 )
@@ -123,7 +131,7 @@ DIRECTION_SUFFIX_RE = re.compile(
 
 @dataclass(frozen=True)
 class DirectIntent:
-    kind: Literal["pick", "drop", "pick_and_drop", "survey"]
+    kind: Literal["pick", "drop", "pick_and_drop", "survey", "hi", "point"]
     pick_label: str | None = None
     pick_kind: GraspKind | None = None
     drop_label: str | None = None
@@ -277,8 +285,10 @@ async def auto_pick(
 def parse_direct_intent(text: str) -> DirectIntent | None:
     """Return a zero-LLM DirectIntent for unambiguous everyday commands, or None."""
     stripped = text.strip()
-    if not stripped or ("?" in stripped and not SURVEY_RE.match(stripped)):
+    if not stripped:
         return None
+    if HI_RE.match(stripped):
+        return DirectIntent(kind="hi")
     if SURVEY_RE.match(stripped):
         return DirectIntent(kind="survey")
     words = {
@@ -287,6 +297,14 @@ def parse_direct_intent(text: str) -> DirectIntent | None:
         if w.strip(".,!?;:\"'()[]{}")
     }
     if words & COMPLEX_OR_UNSAFE_WORDS or any(ch.isdigit() for ch in stripped):
+        return None
+    point_match = POINT_RE.match(stripped)
+    if point_match:
+        point_label, _ = _clean_pick_target(point_match.group("pick"))
+        if _valid_object_label(point_label):
+            return DirectIntent(kind="point", pick_label=point_label)
+        return None
+    if "?" in stripped:
         return None
 
     both = PICK_THEN_DROP_RE.match(stripped)
@@ -354,6 +372,10 @@ def describe_intent(intent: DirectIntent) -> str:
         else ""
     )
     match intent.kind:
+        case "hi":
+            return "Greet the operator and wave hello, then return to observe pose."
+        case "point":
+            return f"Locate the {intent.pick_label} and hover ~3 cm above it to point it out."
         case "survey":
             return "Survey the table and list what is on it."
         case "pick":
@@ -367,7 +389,16 @@ def describe_intent(intent: DirectIntent) -> str:
 async def _execute_direct_intent(
     ctx: ArmContext, router: SkillRouter, intent: DirectIntent
 ) -> tuple[str, SkillResult]:
+    from point_and_pick.skills.demo_actions import PointAtItem, WaveHi
+
     async with router.motion_lock():
+        if intent.kind == "hi":
+            res = await WaveHi(ctx).call({})
+            return format_skill_reply("wave_hi", res), res
+        if intent.kind == "point":
+            assert intent.pick_label is not None
+            res = await PointAtItem(ctx).call({"target": {"label": intent.pick_label}})
+            return format_skill_reply("point_at_item", res), res
         if intent.kind == "survey":
             res = await ObserveWorkspace(ctx).call({})
             return format_skill_reply("observe_workspace", res), res
@@ -450,6 +481,33 @@ def format_skill_reply(tool_name: str, result: SkillResult | dict[str, object]) 
         return f"Found {loc!r} at {pt} mm ({data.get('how', 'in wrist view')})."
     if tool_name == "go_observe":
         return f"Moved to observe pose at {data.get('at_angle_deg', 0):+.0f}°."
+    if tool_name == "wave_hi":
+        saw = data.get("saw_hand")
+        return (
+            "Waved hello and followed your hand, then returned to observe pose."
+            if saw
+            else "Looked up to say hello and returned to observe pose."
+        )
+    if tool_name == "point_at_item":
+        return (
+            f"Pointed above {data.get('label', 'object')!r} at "
+            f"{data.get('pointed_mm')} mm and returned to observe pose."
+        )
+    if tool_name == "give_to_hand":
+        return (
+            f"Picked up {data.get('given')!r} and placed it gently onto your hand "
+            f"at {data.get('release_mm')} mm."
+        )
+    if tool_name == "place_on_hand":
+        return (
+            f"Placed held item onto your hand at {data.get('release_mm')} mm "
+            "and returned to observe pose."
+        )
+    if tool_name == "take_from_hand":
+        return (
+            f"Took object from your hand at {data.get('palm_mm')} mm "
+            f"(jaw opening {data.get('gripper_opening')})."
+        )
     return f"Completed {tool_name}."
 
 

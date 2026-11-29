@@ -8,10 +8,16 @@ import numpy as np
 from google.genai import types as genai_types
 from point_and_pick import grasp_pose
 from point_and_pick.grasp_pose import PREVIEW_BATCH, GraspPlan, plan_grasp
-from point_and_pick.object_finder import ObjectFinder, _gemini_thinking_fast
+from point_and_pick.object_finder import (
+    ObjectFinder,
+    _gemini_thinking_fast,
+    _parse_box,
+    finger_overlap,
+)
 from point_and_pick.skills.agent_loop import AgentLoop, _gemini_thinking_config
 from point_and_pick.skills.arm import ArmContext
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
+from point_and_pick.skills.demo_actions import skin_palm_px
 from point_and_pick.skills.events import AgentEvent
 from point_and_pick.skills.router import SkillRouter
 from point_and_pick.skills.sequence import (
@@ -85,11 +91,28 @@ class SequenceWorkflowTests(unittest.IsolatedAsyncioTestCase):
             parse_direct_intent("What's on the table?"),
             DirectIntent(kind="survey"),
         )
+        self.assertEqual(
+            parse_direct_intent("Wave hi!"),
+            DirectIntent(kind="hi"),
+        )
+        self.assertEqual(
+            parse_direct_intent("hello"),
+            DirectIntent(kind="hi"),
+        )
+        self.assertEqual(
+            parse_direct_intent("Which one is the red tape roll?"),
+            DirectIntent(kind="point", pick_label="red tape roll"),
+        )
+        self.assertEqual(
+            parse_direct_intent("point at the blue block"),
+            DirectIntent(kind="point", pick_label="blue block"),
+        )
 
     def test_direct_intent_defers_unsafe_or_sdk_requests_to_carbon(self) -> None:
         for deferred in (
             "hand me the red pen",
             "give it to my hand",
+            "show me the red pen",
             "pick up the cup of water",
             "move the wrist 5 cm up",
             "open the gripper halfway",
@@ -295,6 +318,78 @@ class SequenceWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 },
             ),
         )
+        self.assertIn(
+            "Waved hello",
+            format_skill_reply("wave_hi", {"saw_hand": True}),
+        )
+        self.assertIn(
+            "Pointed above 'red tape roll'",
+            format_skill_reply(
+                "point_at_item",
+                {"label": "red tape roll", "pointed_mm": [210, 15, 55]},
+            ),
+        )
+        self.assertIn(
+            "Picked up 'red cylinder' and placed it gently onto your hand",
+            format_skill_reply(
+                "give_to_hand",
+                {"given": "red cylinder", "release_mm": [230, 0, 50]},
+            ),
+        )
+        self.assertIn(
+            "Placed held item onto your hand",
+            format_skill_reply("place_on_hand", {"release_mm": [220, 10, 55]}),
+        )
+        self.assertIn(
+            "Took object from your hand",
+            format_skill_reply(
+                "take_from_hand", {"palm_mm": [220, 10, 35], "gripper_opening": 0.38}
+            ),
+        )
+
+    def test_finger_mask_rejects_soft_jaw_boxes_and_keeps_table_items(self) -> None:
+        # Box covering the soft gripper finger at bottom-center-right (1280x720).
+        self.assertGreater(finger_overlap((680, 500, 950, 710), 1280, 720), 0.9)
+        rejected, reason = _parse_box(
+            {
+                "found": True,
+                "label": "grey finger",
+                "box_2d": [700, 530, 985, 740],
+            },
+            1280,
+            720,
+            reject_finger=True,
+        )
+        self.assertIsNone(rejected)
+        self.assertIn("gripper finger", reason)
+
+        # Normal object box near the center of the table is accepted cleanly.
+        accepted, ok_reason = _parse_box(
+            {
+                "found": True,
+                "label": "red tape roll",
+                "box_2d": [250, 350, 420, 490],
+            },
+            1280,
+            720,
+            reject_finger=True,
+        )
+        assert accepted is not None
+        self.assertEqual(ok_reason, "ok")
+        self.assertEqual(accepted.label, "red tape roll")
+
+    def test_skin_palm_px_finds_top_down_hand_and_masks_finger_region(self) -> None:
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # Skin patch strictly inside FINGER_REGION_1280 (630..990, 460..720) must be masked out.
+        img[500:700, 660:940] = (130, 160, 210)
+        self.assertIsNone(skin_palm_px(img))
+
+        # Skin patch in upper-middle workspace is detected near its centroid (400, 260).
+        img[160:360, 300:500] = (130, 160, 210)
+        palm = skin_palm_px(img)
+        assert palm is not None
+        self.assertAlmostEqual(palm[0], 400.0, delta=3.0)
+        self.assertAlmostEqual(palm[1], 260.0, delta=3.0)
 
     def test_gemini_4_thinking_never_uses_minimal(self) -> None:
         hydrogen_cfg = cast(

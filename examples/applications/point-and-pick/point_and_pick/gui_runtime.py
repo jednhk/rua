@@ -39,6 +39,8 @@ from point_and_pick.arm_config import (
 )
 from point_and_pick.arm_power import power_on
 from point_and_pick.camera_intrinsics import fit_to_size
+from point_and_pick.gesture_watch import GestureEvent, GestureWatcher
+from point_and_pick.hand_detector import DEFAULT_MODEL as HAND_MODEL
 from point_and_pick.object_finder import (
     DEFAULT_MODELS,
     FinderAnswer,
@@ -58,15 +60,23 @@ from point_and_pick.skills.agent_loop import (
 )
 from point_and_pick.skills.arm import ArmContext
 from point_and_pick.skills.base import Skill, SkillResult
+from point_and_pick.skills.demo_actions import (
+    GiveToHand,
+    PointAtItem,
+    WaveHi,
+    run_idle_breath,
+)
 from point_and_pick.skills.drop import TrackNDropSide, TrackNDropTop
 from point_and_pick.skills.events import AgentEvent
 from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
+from point_and_pick.skills.handover import PlaceOnHand, TakeFromHand, nearest_item
 from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill
 from point_and_pick.skills.router import DEFAULT_ROBOT_TOOLS, SkillRouter
 from point_and_pick.skills.sequence import (
     PickAndDrop,
     execute_direct_intent,
+    format_skill_reply,
     parse_direct_intent,
 )
 from point_and_pick.skills.survey import (
@@ -609,6 +619,10 @@ class GuiController:
         self._subscribers: set[asyncio.Queue[dict[str, object]]] = set()
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._job: asyncio.Task[None] | None = None
+        self._idle_breath_task: asyncio.Task[None] | None = None
+        self.idle_breath_enabled: bool = False
+        self.gesture_watch_enabled: bool = False
+        self._gesture_watcher: GestureWatcher | None = None
         self._connect_lock = asyncio.Lock()
 
     def log(self, kind: LogKind, text: str) -> None:
@@ -670,6 +684,17 @@ class GuiController:
             "halt_reason": self.halt_reason,
             "busy": self._job is not None and not self._job.done(),
             "busy_label": self.busy_label,
+            "idle_breath_enabled": self.idle_breath_enabled,
+            "idle_breathing": (
+                self._idle_breath_task is not None and not self._idle_breath_task.done()
+            ),
+            "gesture_watch_enabled": self.gesture_watch_enabled,
+            "gesture_pose": (
+                None
+                if self._gesture_watcher is None
+                or self._gesture_watcher.last_wrist_pose is None
+                else self._gesture_watcher.last_wrist_pose.value
+            ),
             "agent_model": self.agent_model,
             "thinking_level": self.thinking_level,
             "vision_provider": self.provider,
@@ -903,6 +928,7 @@ class GuiController:
         try:
             lease_cm = station.holding_lease(
                 f"point and pick: gui ({profile.mode})",
+                take=True,
                 required_cameras=[profile.wrist_camera],
             )
             lease = await lease_cm.__aenter__()
@@ -1014,6 +1040,11 @@ class GuiController:
             TrackNDropTop(ctx),
             TrackNDropSide(ctx),
             PickAndDrop(ctx),
+            PointAtItem(ctx),
+            WaveHi(ctx),
+            GiveToHand(ctx),
+            PlaceOnHand(ctx),
+            TakeFromHand(ctx),
             ContextRead(self.shared),
         ]
         if ctx.scene is not None and not ctx.phone_search_locked:
@@ -1347,6 +1378,7 @@ class GuiController:
                         self.halted = True
                         self.halt_reason = f"Station trip: {trip}"
                         self.log("stop", f"Protective trip detected: {trip}")
+                    await self._tick_idle_features(state.mode)
                     self._emit_state()
             except asyncio.CancelledError:
                 raise
@@ -1355,7 +1387,104 @@ class GuiController:
                 await asyncio.sleep(1.0)
             await asyncio.sleep(TELEMETRY_POLL_S)
 
+    async def _stop_idle_breath(self) -> None:
+        task = self._idle_breath_task
+        self._idle_breath_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def _tick_idle_features(self, mode: ArmMode) -> None:
+        is_busy = self._job is not None and not self._job.done()
+        can_idle = (
+            self.phase == "connected"
+            and self.lease_held
+            and not self.halted
+            and not is_busy
+            and mode == ArmMode.holding
+        )
+        if not can_idle or not self.idle_breath_enabled:
+            await self._stop_idle_breath()
+        elif (
+            self._idle_breath_task is None or self._idle_breath_task.done()
+        ) and self.ctx is not None:
+            self._idle_breath_task = asyncio.create_task(run_idle_breath(self.ctx))
+
+        if can_idle and self.gesture_watch_enabled:
+            await self._poll_gesture_watch()
+
+    def _ensure_gesture_watcher(self) -> GestureWatcher | None:
+        if self._gesture_watcher is not None:
+            return self._gesture_watcher
+        if self.profile is None:
+            return None
+        if not HAND_MODEL.is_file():
+            self.gesture_watch_enabled = False
+            self.log(
+                "error",
+                f"Hand gesture watch requires {HAND_MODEL.name} in models/.",
+            )
+            return None
+        scene_cam = (
+            self.ctx.scene.camera
+            if self.ctx is not None and self.ctx.scene is not None
+            else None
+        )
+        self._gesture_watcher = GestureWatcher(
+            wrist_camera=self.profile.wrist_camera, scene=scene_cam
+        )
+        return self._gesture_watcher
+
+    async def _poll_gesture_watch(self) -> None:
+        watcher = self._ensure_gesture_watcher()
+        profile = self.profile
+        if watcher is None or profile is None:
+            return
+        wrist_jpeg = self._jpegs.get(profile.wrist_camera)
+        if wrist_jpeg is not None:
+            await watcher.feed_wrist(decode_jpeg(wrist_jpeg))
+        if self._scene_latest_bgr is not None:
+            await watcher.feed_scene(self._scene_latest_bgr)
+        ev = watcher.poll()
+        if ev is not None:
+            self._dispatch_gesture_event(ev)
+
+    def _dispatch_gesture_event(self, ev: GestureEvent) -> None:
+        opening = _as_float(self.telemetry.get("gripper_opening"), 0.0)
+        self.log("vision", f"Gesture detected on {ev.camera}: {ev.kind}")
+        if ev.kind == "open_hand" and opening >= 0.04:
+            self._start_job(
+                "Gesture: place on hand",
+                self._run_direct_handover("place"),
+            )
+            return
+        if ev.kind == "cupped_hand" and opening < 0.04:
+            self._start_job(
+                "Gesture: take from hand",
+                self._run_direct_handover("take"),
+            )
+            return
+        if ev.kind == "pointing" and ev.pointed_table_m is not None:
+            label = nearest_item(self.shared, ev.pointed_table_m)
+            if label is not None:
+                self.log("vision", f"Pointing ray matched workspace item {label!r}.")
+                self._start_job(
+                    f"Pointed at {label}",
+                    self._run_direct_point(label),
+                )
+                return
+        agent_ev = AgentEvent("gesture_detected", ev.summary())
+        self._start_job(
+            f"Gesture ({ev.kind})",
+            self._run_wrist_event(agent_ev, start_observe=True),
+        )
+
     async def _disconnect_unlocked(self, *, stop_managed: bool) -> None:
+        await self._stop_idle_breath()
+        if self._gesture_watcher is not None:
+            self._gesture_watcher.close()
+            self._gesture_watcher = None
         if self._job is not None and not self._job.done():
             self._job.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1411,6 +1540,7 @@ class GuiController:
         """Immediate stop: cancels active job and stops the arm (no lease needed)."""
         self.halted = True
         self.halt_reason = "Operator emergency stop"
+        await self._stop_idle_breath()
         if self._job is not None and not self._job.done():
             self._job.cancel()
         outcome = "disconnected"
@@ -1513,6 +1643,20 @@ class GuiController:
             return self._apply_gripper_config(payload)
         if action == "set_phone_lock":
             return self._apply_phone_lock(payload)
+        if action == "set_idle_breath":
+            enabled = bool(payload.get("enabled", False))
+            self.idle_breath_enabled = enabled
+            self.log("system", f"Idle breathing: {'ON' if enabled else 'OFF'}.")
+            self._emit_state()
+            return {"ok": True}
+        if action == "set_gesture_watch":
+            enabled = bool(payload.get("enabled", False))
+            self.gesture_watch_enabled = enabled
+            if enabled and self._gesture_watcher is not None:
+                self._gesture_watcher.rearm(quiet_s=0.5)
+            self.log("system", f"Hand gesture watch: {'ON' if enabled else 'OFF'}.")
+            self._emit_state()
+            return {"ok": True}
         return None
 
     def _apply_gemini_key(self, payload: dict[str, object]) -> dict[str, object]:
@@ -1621,6 +1765,9 @@ class GuiController:
         if action == "survey":
             self._start_job("Workspace survey", self._run_direct_survey())
             return {"ok": True}
+        if action == "wave_hi":
+            self._start_job("Wave hi", self._run_direct_wave_hi())
+            return {"ok": True}
         return {"ok": False, "error": f"Unknown action: {action!r}"}
 
     async def _try_acquire_lease(self) -> dict[str, object]:
@@ -1647,6 +1794,7 @@ class GuiController:
         self.busy_label = label
 
         async def runner() -> None:
+            await self._stop_idle_breath()
             try:
                 await coro
             except asyncio.CancelledError:
@@ -1659,6 +1807,8 @@ class GuiController:
                 self.halted = True
                 self.halt_reason = f"Unhandled error: {error}"
             finally:
+                if self._gesture_watcher is not None and self.gesture_watch_enabled:
+                    self._gesture_watcher.rearm()
                 self.busy_label = None
                 self._emit_state()
 
@@ -1752,6 +1902,54 @@ class GuiController:
             if result.halt:
                 self.halted = True
                 self.halt_reason = result.text
+        self._emit_state()
+
+    async def _run_direct_wave_hi(self) -> None:
+        assert self.ctx is not None
+        assert self.wrist_router is not None
+        await self._ensure_powered()
+        async with self.wrist_router.motion_lock():
+            res = await WaveHi(self.ctx).call({})
+        self.log(
+            "agent" if not res.is_error else "error", format_skill_reply("wave_hi", res)
+        )
+        if res.halt:
+            self.halted = True
+            self.halt_reason = res.text
+        self._emit_state()
+
+    async def _run_direct_point(self, label: str) -> None:
+        assert self.ctx is not None
+        assert self.wrist_router is not None
+        await self._ensure_powered()
+        async with self.wrist_router.motion_lock():
+            res = await PointAtItem(self.ctx).call({"target": {"label": label}})
+        self.log(
+            "agent" if not res.is_error else "error",
+            format_skill_reply("point_at_item", res),
+        )
+        if res.halt:
+            self.halted = True
+            self.halt_reason = res.text
+        self._emit_state()
+
+    async def _run_direct_handover(self, kind: Literal["place", "take"]) -> None:
+        assert self.ctx is not None
+        assert self.wrist_router is not None
+        await self._ensure_powered()
+        skill: Skill[Any] = (
+            PlaceOnHand(self.ctx) if kind == "place" else TakeFromHand(self.ctx)
+        )
+        tool_name = "place_on_hand" if kind == "place" else "take_from_hand"
+        async with self.wrist_router.motion_lock():
+            res = await skill.call({})
+        self.log(
+            "agent" if not res.is_error else "error",
+            format_skill_reply(tool_name, res),
+        )
+        if res.halt:
+            self.halted = True
+            self.halt_reason = res.text
         self._emit_state()
 
     async def shutdown(self) -> None:

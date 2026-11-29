@@ -697,9 +697,12 @@
 
         <div class="quick-bar">
           <button class="small" id="act-observe" onclick="runAction('observe', {angle_deg: 0})">Observe 0°</button>
+          <button class="small" id="act-wave" onclick="runAction('wave_hi')">Wave Hi</button>
           <button class="small" id="act-survey" onclick="runAction('survey')">Survey Table</button>
           <button class="small" id="act-scene" style="display:none;" onclick="runAction('scene_observe')">Scene Observe</button>
           <button class="small" id="act-drop" onclick="sendPreset('Put what you are holding down on the table')">Drop on Table</button>
+          <button class="small" id="act-gestures" onclick="toggleGestureWatch()" title="Watch wrist/scene cameras for open palm, cupped hand, or pointing">Gestures: Off</button>
+          <button class="small" id="act-breath" onclick="toggleIdleBreath()" title="Smooth 25 Hz idle breathing at observe pose (cancels immediately on command)">Breath: Off</button>
           <button class="small" id="act-enable" onclick="runAction('enable')">Enable</button>
           <button class="small" id="act-disable" onclick="requestTorqueOff()">Torque Off</button>
           <button class="small" onclick="runAction('reset_chat')" style="margin-left:auto;">Reset Chat</button>
@@ -720,13 +723,16 @@
           </div>
 
           <div class="composer-row">
-            <input id="prompt-input" placeholder="Ask the arm, e.g. 'Pick up the red cylinder' or 'What is on the table?'" />
+            <input id="prompt-input" placeholder="Ask or speak: 'Wave hi', 'Which one is the tape?', 'Give me the red cylinder'…" />
+            <button id="btn-mic" onclick="toggleVoiceInput()" title="Speak a command using browser microphone">🎤 Voice</button>
             <button id="btn-send" class="primary" onclick="sendPrompt()">Send</button>
           </div>
 
           <div class="suggestions">
+            <button onclick="sendPreset('Wave hi')">Wave hi</button>
             <button onclick="sendPreset('What is on the table?')">What's on the table?</button>
-            <button onclick="sendPreset('Find the red tape roll')">Find red tape roll</button>
+            <button onclick="sendPreset('Which one is the red tape roll?')">Which is red tape?</button>
+            <button onclick="sendPreset('Give me the red cylinder')">Give me red cylinder</button>
             <button onclick="sendPreset('Pick up the red cylinder')">Pick red cylinder</button>
             <button onclick="sendPreset('Put it down on the table to the left')">Drop left</button>
           </div>
@@ -1027,6 +1033,64 @@
       sendPrompt();
     }
 
+    function toggleIdleBreath() {
+      const next = !(appState && appState.idle_breath_enabled);
+      runAction('set_idle_breath', { enabled: next });
+    }
+
+    function toggleGestureWatch() {
+      const next = !(appState && appState.gesture_watch_enabled);
+      runAction('set_gesture_watch', { enabled: next });
+    }
+
+    let speechRec = null;
+    let listeningVoice = false;
+
+    function toggleVoiceInput() {
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        appendLocalLog('error', 'Browser speech recognition is not supported here (try Chrome or Edge).');
+        return;
+      }
+      const btn = document.getElementById('btn-mic');
+      if (listeningVoice && speechRec) {
+        speechRec.stop();
+        return;
+      }
+      speechRec = new SpeechRec();
+      speechRec.lang = 'en-US';
+      speechRec.interimResults = true;
+      speechRec.continuous = false;
+      let finalTranscript = '';
+      speechRec.onstart = () => {
+        listeningVoice = true;
+        btn.className = 'danger';
+        btn.textContent = '⏹ Listening…';
+      };
+      speechRec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const piece = event.results[i][0].transcript;
+          if (event.results[i].isFinal) finalTranscript += piece;
+          else interim += piece;
+        }
+        document.getElementById('prompt-input').value = (finalTranscript || interim).trim();
+      };
+      speechRec.onerror = (event) => {
+        appendLocalLog('error', `Voice input: ${event.error}`);
+      };
+      speechRec.onend = () => {
+        listeningVoice = false;
+        btn.className = '';
+        btn.textContent = '🎤 Voice';
+        if (finalTranscript.trim()) {
+          document.getElementById('prompt-input').value = finalTranscript.trim();
+          sendPrompt();
+        }
+      };
+      speechRec.start();
+    }
+
     function renderState() {
       if (!appState) return;
       const s = appState;
@@ -1164,10 +1228,25 @@
       // Action button enablement
       const hasLease = connected && Boolean(s.lease_held);
       const canAct = hasLease && !s.busy && !s.halted;
-      ['act-observe', 'act-survey', 'act-drop', 'btn-send'].forEach(id => {
+      ['act-observe', 'act-wave', 'act-survey', 'act-drop', 'btn-send'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = !canAct;
       });
+      const gestureBtn = document.getElementById('act-gestures');
+      if (gestureBtn) {
+        gestureBtn.disabled = !hasLease;
+        const poseNote = s.gesture_pose ? ` (${s.gesture_pose})` : '';
+        gestureBtn.textContent = s.gesture_watch_enabled ? `Gestures: On${poseNote}` : 'Gestures: Off';
+        gestureBtn.className = s.gesture_watch_enabled ? 'small sim-btn' : 'small';
+      }
+      const breathBtn = document.getElementById('act-breath');
+      if (breathBtn) {
+        breathBtn.disabled = !hasLease;
+        breathBtn.textContent = s.idle_breath_enabled
+          ? (s.idle_breathing ? 'Breath: Active' : 'Breath: On')
+          : 'Breath: Off';
+        breathBtn.className = s.idle_breath_enabled ? 'small sim-btn' : 'small';
+      }
       const actScene = document.getElementById('act-scene');
       if (actScene) actScene.disabled = !(connected && sceneAvail && !s.busy);
       if (targetAgent === 'scene' && connected && sceneAvail && !s.busy) {

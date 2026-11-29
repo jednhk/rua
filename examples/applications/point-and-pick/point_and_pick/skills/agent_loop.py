@@ -57,6 +57,11 @@ TERMINAL_SKILLS = frozenset(
         "observe_workspace",
         "find_item",
         "go_observe",
+        "wave_hi",
+        "point_at_item",
+        "give_to_hand",
+        "place_on_hand",
+        "take_from_hand",
     }
 )
 
@@ -90,6 +95,14 @@ Tool selection & safety rules:
     target or `"table"` (with optional `angle_deg`, + = robot's left).
   - `pick_and_drop` picks up `target` and immediately drops it onto/into
     `drop_target` in a single tool call when both pick and place are requested.
+  - `point_at_item` locates `target` and hovers ~3 cm above it to point it out
+    when asked "which one is X?" or "show me X".
+  - `wave_hi` greets a waving person using camera pan + wrist flex only.
+  - `give_to_hand` picks up `target` and places it slowly (0.25 rad/s) onto the
+    operator's open palm when asked "give me X" / "hand me X"; `place_on_hand`
+    places an already-held object onto an open palm; `take_from_hand` takes an
+    object resting on a cupped palm. Never use raw `move_arms` / `action_sequence`
+    toward a person — only use these speed-capped hand-over skills when asked.
 - Direct Hebbian SDK tools (`preview_pose`, `action_sequence`, `move_arms`,
   `set_arm_gripper`, `observe`, `stop`):
   - Use these whenever you want direct Cartesian or joint control, custom
@@ -100,8 +113,6 @@ Tool selection & safety rules:
   - Keep speed conservative near contact or the table (at most ~0.5 rad/s / ~28 deg/s).
   - After any motion, check the result (`observe` refreshes state and revisions
     if needed before another direct SDK move).
-- Never move the arm toward a person. Handing to or taking from a person is a
-  decision only for now: say what you would do.
 - Never search a phone/scene camera after wrist acquisition.
 - If a result is an error or protective halt, stop this request and report it
   clearly. Never retry blind after a halt or failure.

@@ -25,9 +25,11 @@ from point_and_pick.object_finder import ObjectFinder, encode_jpeg
 from point_and_pick.shared_context import SharedContext, context_file_for
 from point_and_pick.skills.agent_loop import AgentLoop
 from point_and_pick.skills.arm import ArmContext
+from point_and_pick.skills.demo_actions import GiveToHand, PointAtItem, WaveHi
 from point_and_pick.skills.drop import TrackNDropSide, TrackNDropTop
 from point_and_pick.skills.events import AgentEvent
 from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
+from point_and_pick.skills.handover import PlaceOnHand, TakeFromHand
 from point_and_pick.skills.motion import LocateSkill
 from point_and_pick.skills.router import DEFAULT_ROBOT_TOOLS, SkillRouter
 from point_and_pick.skills.survey import (
@@ -181,10 +183,15 @@ class GuiProfileTests(unittest.TestCase):
                 FindItem(dummy_ctx),
                 ObserveWorkspace(dummy_ctx),
                 LocateSkill(dummy_ctx),
+                PointAtItem(dummy_ctx),
+                WaveHi(dummy_ctx),
                 TrackNPickTop(dummy_ctx),
                 TrackNPickSide(dummy_ctx),
                 TrackNDropTop(dummy_ctx),
                 TrackNDropSide(dummy_ctx),
+                GiveToHand(dummy_ctx),
+                PlaceOnHand(dummy_ctx),
+                TakeFromHand(dummy_ctx),
                 ContextRead(shared),
             ]
         )
@@ -196,7 +203,7 @@ class GuiProfileTests(unittest.TestCase):
         adapter = GeminiRobotTools(cast(RobotTools, router))
         decls = adapter.tools[0].function_declarations
         assert decls is not None
-        self.assertEqual(len(decls), 9)
+        self.assertEqual(len(decls), 14)
 
     def test_runtime_gripper_reconfiguration(self) -> None:
         orig_flipped = grasp_pose.JAWS_FLIPPED
@@ -263,12 +270,34 @@ class GuiServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/html", headers["content-type"])
         self.assertIn(b"STOP", body)
+        self.assertIn(b"Wave Hi", body)
+        self.assertIn(b"Voice", body)
 
         status, _, body = await self._http("GET", "/api/state")
         self.assertEqual(status, 200)
         data = json.loads(body)
         self.assertEqual(data["state"]["phase"], "disconnected")
         self.assertIn("hardware", data["state"])
+        self.assertFalse(data["state"]["idle_breath_enabled"])
+        self.assertFalse(data["state"]["gesture_watch_enabled"])
+
+        status, _, body = await self._http(
+            "POST",
+            "/api/action",
+            {"action": "set_idle_breath", "enabled": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+        self.assertTrue(self.controller.idle_breath_enabled)
+
+        status, _, body = await self._http(
+            "POST",
+            "/api/action",
+            {"action": "set_gesture_watch", "enabled": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+        self.assertTrue(self.controller.gesture_watch_enabled)
 
     async def test_stop_and_clear_halt_and_gripper_action(self) -> None:
         status, _, body = await self._http("POST", "/api/stop", {})
