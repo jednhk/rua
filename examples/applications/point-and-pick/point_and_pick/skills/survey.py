@@ -21,9 +21,11 @@ from point_and_pick.shared_context import SharedContext
 from point_and_pick.skills.arm import ArmContext, Located, Target, locate
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
 from point_and_pick.workspace import (
-    SURVEY_STALE_S,
     go_high,
     go_observe,
+    high_search_pose,
+    move_to_pose_safely,
+    pitch_scan_poses,
     scene_items,
     sweep,
 )
@@ -69,9 +71,9 @@ class GoObserve(Skill[AngleInput]):
 class ObserveWorkspace(Skill[NoInput]):
     name = "observe_workspace"
     description = (
-        "Survey the table with the wrist camera from the observe pose: turn the "
-        "base through the front 180 degrees taking photos, list every pickable "
-        "object by base angle, and store it in the shared context."
+        "Inspect the table in front of the arm by moving back and up to the highest "
+        "pose and tilting the wrist camera down and up (no 180-degree base sweep), "
+        "then list every pickable object in the shared context."
     )
     input_model = NoInput
     moves_arm = True
@@ -89,7 +91,10 @@ class ObserveWorkspace(Skill[NoInput]):
                 "views": [round(turn) for turn, _ in survey.frames],
                 "model_seconds": round(survey.model_seconds, 1),
             },
-            cameras={f"turn_{turn:+.0f}": frame.jpeg for turn, frame in survey.frames},
+            cameras={
+                f"view_{idx}": frame.jpeg
+                for idx, (_, frame) in enumerate(survey.frames, start=1)
+            },
         )
 
 
@@ -100,10 +105,9 @@ class FindInput(SkillInput):
 class FindItem(Skill[FindInput]):
     name = "find_item"
     description = (
-        "Find an item with the wrist camera: from the observe pose look in the "
-        "current view; if it isn't there, turn to its angle from the shared "
-        "context (surveying first if the wrist hasn't looked recently, and once "
-        "more before giving up) and box it. Says so if it can't be found."
+        "Find an item in front of the arm: look at the observe pose first; if not "
+        "seen cleanly, move back and up to the highest pose and tilt the wrist "
+        "camera down (closer) and up (further). Never does a 180-degree sweep."
     )
     input_model = FindInput
     moves_arm = True
@@ -124,66 +128,52 @@ class FindItem(Skill[FindInput]):
 async def find_located(
     ctx: ArmContext, description: str
 ) -> tuple[Located, str] | SkillResult:
-    """`find_item`'s steps, for other skills (a drop finds its target this
-    way): (what was found, how) or the failure. Moves the arm."""
+    """`find_item`'s steps (observe pose -> highest pulled-back pose -> pitch camera
+    down/up). Never sweeps 180 deg horizontally."""
+    fallback: tuple[Located, str] | None = None
+
     failed = await go_high(ctx, keep_turn=True)
     if failed is not None:
         return failed
     found = await locate(ctx, Target(label=description))
-    if isinstance(found, Located) and not found.cut_off:
-        return found, "in view at the observe pose"
-    shared = ctx.shared if isinstance(ctx.shared, SharedContext) else None
-    if shared is None:
-        return SkillResult.error("no shared context to look it up in")
-    wrist_age = shared.age_s("wrist")
-    surveyed = False
-    for attempt in range(2):
-        if attempt == 1 or wrist_age is None or wrist_age > SURVEY_STALE_S:
-            if surveyed:
-                break
-            _log(
-                ctx, f"Find: {description!r} not in this view; surveying -80 to +80 deg"
-            )
-            result = await sweep(ctx)
-            if isinstance(result, SkillResult):
-                return result
-            surveyed = True
-            _log(
-                ctx,
-                "Find: the survey saw "
-                + (
-                    ", ".join(
-                        f"{i.label} ({i.angle_deg:+.0f} deg)"
-                        for i in result.items
-                        if i.angle_deg is not None
-                    )
-                    or "nothing"
-                ),
-            )
-        entry = shared.find(description)
-        if entry is not None:
-            _log(
-                ctx,
-                f"Find: turning to {entry.angle_deg:+.0f} deg, where {entry.label!r} was seen",
-            )
-            failed = await go_observe(ctx, entry.angle_deg)
-            if failed is not None:
-                return failed
-            # Look by the survey's label, then by the user's own words; a sighting cut
-            # off at the frame edge still gives the pick a place to start from.
-            for label in dict.fromkeys((entry.label, description)):
-                found = await locate(ctx, Target(label=label))
-                if isinstance(found, Located):
-                    return (
-                        found,
-                        f"turned to {entry.angle_deg:+.0f} deg, where the "
-                        f"{entry.source} camera saw {entry.label!r}",
-                    )
-    _log(ctx, f"Find: {description!r} isn't in the survey either")
+    if isinstance(found, Located):
+        if not found.cut_off:
+            return found, "in view at the observe pose"
+        fallback = (found, "near the frame edge at the observe pose")
+
+    _log(
+        ctx,
+        f"Find: {description!r} not cleanly in view at observe pose; moving back and higher",
+    )
+    high_joints = await high_search_pose(ctx)
+    if isinstance(high_joints, str):
+        if fallback is not None:
+            return fallback
+        return SkillResult.error(high_joints)
+
+    kinematics = await ctx.kinematics()
+    scan_poses = pitch_scan_poses(ctx, kinematics, high_joints)
+    for label, joints in scan_poses:
+        _log(ctx, f"Find: checking {label} for {description!r}")
+        failed = await move_to_pose_safely(ctx, joints)
+        if failed is not None:
+            if fallback is not None:
+                return fallback
+            return failed
+        found = await locate(ctx, Target(label=description))
+        if isinstance(found, Located):
+            if not found.cut_off:
+                return found, f"found from {label}"
+            if fallback is None:
+                fallback = (found, f"near edge from {label}")
+
+    if fallback is not None:
+        return fallback
+
+    _log(ctx, f"Find: {description!r} not visible from observe, high, or pitched views")
     return SkillResult.error(
         f"can't find {description!r}",
-        context=shared.by_angle(),
-        hint="it may be out of view or reach",
+        hint="it may be outside the camera view in front of the arm",
     )
 
 

@@ -1,0 +1,1476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RUA Voice Assistant · Gemini Live + Astra</title>
+  <script src="/static/livekit-client.umd.js"></script>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --panel: #141923;
+      --panel-2: #1b2230;
+      --border: #263043;
+      --text: #e8edf5;
+      --muted: #8b98ad;
+      --accent: #4f8cff;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a855f7;
+      --cyan: #06b6d4;
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      height: 100%;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Top bar */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .chip {
+      font-size: 11px;
+      font-family: var(--mono);
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .voice-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 500;
+      text-transform: capitalize;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.listening { background: var(--green); box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.2); animation: pulse 1.6s infinite; }
+    .dot.speaking { background: var(--accent); box-shadow: 0 0 0 4px rgba(79, 140, 255, 0.25); animation: pulse 0.9s infinite; }
+    .dot.thinking { background: var(--amber); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.25); animation: pulse 1s infinite; }
+    .dot.connecting { background: var(--purple); animation: pulse 1s infinite; }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.25); opacity: 0.7; }
+    }
+
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    }
+    button:hover:not(:disabled) { background: #242e40; border-color: #3a4964; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { background: #3b7bff; }
+    button.danger { background: var(--red); border-color: var(--red); color: #fff; font-weight: 600; }
+    button.danger:hover:not(:disabled) { background: #dc2626; }
+    button.sm { padding: 4px 10px; font-size: 12px; }
+    button.active-tab { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    /* Main grid */
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1.4fr) minmax(340px, 1fr);
+      gap: 14px;
+      padding: 14px 18px;
+      overflow: hidden;
+    }
+    @media (max-width: 1020px) {
+      main { grid-template-columns: 1fr; overflow-y: auto; }
+    }
+
+    .left-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    .section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+    }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      gap: 8px;
+    }
+    .section-title {
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    /* Camera Grid */
+    .camera-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+    }
+    .camera-card {
+      position: relative;
+      background: #07090d;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      aspect-ratio: 16 / 9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .camera-card img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .camera-overlay {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      right: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+    }
+    .camera-badge {
+      background: rgba(12, 15, 20, 0.8);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-family: var(--mono);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+    .camera-actions {
+      position: absolute;
+      bottom: 8px;
+      right: 8px;
+    }
+    .camera-empty {
+      color: var(--muted);
+      font-size: 13px;
+      padding: 28px;
+      text-align: center;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+
+    /* Arms Grid */
+    .arms-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 12px;
+    }
+    .arm-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .arm-card.placeholder {
+      background: transparent;
+      border: 1px dashed var(--border);
+      color: var(--muted);
+      justify-content: center;
+      align-items: flex-start;
+      gap: 6px;
+    }
+    .arm-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .arm-name {
+      font-weight: 600;
+      font-size: 15px;
+    }
+    .arm-sub {
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--muted);
+    }
+    .mode-badge {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .mode-holding { background: rgba(34, 197, 94, 0.16); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .mode-moving { background: rgba(79, 140, 255, 0.2); color: #93c5fd; border: 1px solid rgba(79, 140, 255, 0.45); }
+    .mode-disabled { background: rgba(139, 152, 173, 0.15); color: #cbd5e1; border: 1px solid rgba(139, 152, 173, 0.3); }
+    .mode-faulted, .mode-offline { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      font-size: 12px;
+    }
+    .metric {
+      background: rgba(12, 15, 20, 0.5);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      border-radius: 7px;
+      padding: 7px 9px;
+    }
+    .metric-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .gripper-bar {
+      height: 6px;
+      background: #0c0f14;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .gripper-fill {
+      height: 100%;
+      background: var(--cyan);
+      transition: width 0.2s;
+    }
+
+    .run-box {
+      background: rgba(79, 140, 255, 0.08);
+      border: 1px solid rgba(79, 140, 255, 0.28);
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-size: 12px;
+    }
+    .run-box-title {
+      font-weight: 600;
+      color: #93c5fd;
+      margin-bottom: 4px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .plan-list {
+      margin: 6px 0 0;
+      padding-left: 16px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .plan-list li.active { color: #fff; font-weight: 600; }
+    .plan-list li.done { color: #4ade80; text-decoration: line-through; }
+
+    .arm-controls {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .harness-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: rgba(12, 15, 20, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 7px;
+      padding: 6px 9px;
+      font-size: 12px;
+    }
+    select.harness-select {
+      background: #0d1118;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+    .arm-prompt-row {
+      display: flex;
+      gap: 6px;
+    }
+    input[type="text"] {
+      flex: 1;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
+
+    /* Activity feed */
+    .feed-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+    }
+    .feed-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .event-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .event-card.user {
+      background: rgba(79, 140, 255, 0.12);
+      border-color: rgba(79, 140, 255, 0.35);
+      align-self: flex-end;
+      max-width: 90%;
+    }
+    .event-card.assistant {
+      background: rgba(168, 85, 247, 0.1);
+      border-color: rgba(168, 85, 247, 0.32);
+      align-self: flex-start;
+      max-width: 92%;
+    }
+    .event-card.tool {
+      border-left: 3px solid var(--cyan);
+    }
+    .event-card.tool.error { border-left-color: var(--red); }
+    .event-card.tool.completed { border-left-color: var(--green); }
+    .event-card.astra {
+      border-left: 3px solid var(--amber);
+      background: rgba(245, 158, 11, 0.06);
+    }
+    .event-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 4px;
+      gap: 8px;
+    }
+    .event-tag {
+      font-family: var(--mono);
+      font-weight: 600;
+      color: var(--text);
+    }
+    .event-json {
+      margin-top: 6px;
+      padding: 6px 8px;
+      background: rgba(12, 15, 20, 0.7);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 140px;
+      overflow-y: auto;
+    }
+
+    .feed-footer {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--panel);
+    }
+    .chat-row {
+      display: flex;
+      gap: 8px;
+    }
+    .mic-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .gate-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .gate-meter {
+      position: relative;
+      flex: 1;
+      height: 8px;
+      background: #0b0e14;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .gate-level {
+      height: 100%;
+      width: 0%;
+      background: var(--muted);
+      transition: width 0.04s linear, background 0.08s;
+    }
+    .gate-level.open {
+      background: var(--green);
+    }
+    .gate-marker {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--amber);
+      pointer-events: none;
+    }
+    .gate-row input[type="range"] {
+      width: 96px;
+      accent-color: var(--amber);
+    }
+    .mic-btn {
+      flex: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 13px;
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .mic-btn:hover:not(:disabled) {
+      background: #3b7bff;
+      border-color: #3b7bff;
+    }
+    .mic-btn.live {
+      background: rgba(34, 197, 94, 0.18);
+      border-color: rgba(34, 197, 94, 0.65);
+      color: #86efac;
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.14);
+    }
+    .mic-btn.live:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.65);
+      color: #fecaca;
+    }
+    .event-card.voice-err {
+      border-left: 3px solid var(--red);
+      background: rgba(239, 68, 68, 0.1);
+      color: #fecaca;
+    }
+    .fault-banner {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fecaca;
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+
+    /* LiveKit Phone Camera QR Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 13, 0.78);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      width: 100%;
+      max-width: 440px;
+      padding: 18px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+    .qr-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin: 12px 0;
+    }
+    .qr-box img {
+      background: #fff;
+      padding: 10px;
+      border-radius: 8px;
+      width: 220px;
+      height: 220px;
+      object-fit: contain;
+    }
+    .invite-field {
+      width: 100%;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 8px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <h1>RUA Voice Assistant</h1>
+        <span class="chip" id="chip-voice-model">Gemini Live</span>
+        <span class="chip" id="chip-astra-model">GPT-6.2 Astra</span>
+        <a href="http://127.0.0.1:8793/viewer/" target="_blank" style="color: var(--muted); font-size: 12px; text-decoration: none;">3D Viewer ↗</a>
+      </div>
+      <div class="controls">
+        <div class="voice-pill">
+          <span class="dot" id="voice-dot"></span>
+          <span id="voice-label">Disconnected</span>
+        </div>
+        <button id="btn-stop-all" class="danger">STOP ALL</button>
+      </div>
+    </header>
+
+    <main>
+      <div class="left-col">
+        <!-- Camera streams -->
+        <section class="section">
+          <div class="section-header">
+            <span class="section-title">What We're Seeing · Live Camera Streams</span>
+            <button class="sm" id="btn-observe-now">Ask Gemini to Describe View</button>
+          </div>
+          <div id="camera-grid" class="camera-grid">
+            <div class="camera-empty">Waiting for station camera stream...</div>
+          </div>
+        </section>
+
+        <!-- Arms -->
+        <section class="section">
+          <div class="section-header">
+            <span class="section-title">Robot Arms &amp; Status</span>
+            <span class="chip" id="arms-count-chip">0 online</span>
+          </div>
+          <div id="arms-grid" class="arms-grid"></div>
+        </section>
+      </div>
+
+      <!-- Right column: Tool calls, Astra runs, Transcripts -->
+      <aside class="right-col">
+        <div class="feed-header">
+          <span class="section-title">Live Stream · Tool Calls &amp; Chat</span>
+          <div class="tabs">
+            <button class="sm active-tab" data-filter="all">All</button>
+            <button class="sm" data-filter="tools">Tools &amp; Astra</button>
+            <button class="sm" data-filter="chat">Voice Chat</button>
+          </div>
+        </div>
+        <div id="feed-list" class="feed-list"></div>
+        <div class="feed-footer">
+          <form id="chat-form" class="chat-row">
+            <input
+              type="text"
+              id="chat-input"
+              placeholder="Type a message or visual question..."
+              autocomplete="off"
+            />
+            <button type="submit" class="primary sm">Send</button>
+          </form>
+          <div class="mic-row">
+            <button type="button" id="btn-connect" class="mic-btn">
+              <span id="mic-icon">🎙</span>
+              <span id="mic-label">Start Voice</span>
+            </button>
+            <button type="button" id="btn-mute" class="sm" style="display:none;">Mute</button>
+            <button type="button" id="btn-clear-history" class="sm" title="Stop all arm motion, cancel active runs, and clear chat/context for a fresh run">Clear &amp; Stop</button>
+          </div>
+          <div class="gate-row" title="Only sends mic audio above this volume level to Gemini">
+            <span>Mic Gate</span>
+            <div class="gate-meter">
+              <div id="gate-level" class="gate-level"></div>
+              <div id="gate-marker" class="gate-marker" style="left:30%;"></div>
+            </div>
+            <input type="range" id="gate-slider" min="0" max="60" step="1" value="18" />
+            <span id="gate-value" style="font-family:var(--mono); min-width:22px; text-align:right;">18</span>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Hidden container for LiveKit remote audio elements -->
+  <div id="audio-sink" style="display:none;"></div>
+
+  <!-- LiveKit Phone Camera QR Modal -->
+  <div id="phone-modal" class="modal-backdrop" onclick="if (event.target === this) closePhoneModal()">
+    <div class="modal-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+        <h3 id="phone-modal-title" style="margin:0; font-size:15px;">Phone Camera (LiveKit QR)</h3>
+        <span id="phone-live-pill" class="chip">Waiting</span>
+      </div>
+      <p style="margin:0 0 10px; font-size:12.5px; color:var(--muted); line-height:1.45;">
+        Scan the QR code on your phone and tap <strong>Start streaming</strong>. The camera feed will automatically appear in this dashboard and in Gemini's camera observations.
+      </p>
+      <div style="display:flex; gap:6px; align-items:center; margin-bottom:10px;">
+        <label style="font-size:12px; color:var(--muted);">Label</label>
+        <input id="phone-label-input" type="text" value="scene" placeholder="scene (streams as phone_scene)" />
+        <button type="button" id="btn-create-invite" class="sm primary" onclick="requestPhoneInvite()">Create Invite</button>
+      </div>
+      <div id="phone-error" class="fault-banner" style="display:none; margin-bottom:10px;"></div>
+      <div id="phone-invite-body" style="display:none;">
+        <div class="qr-box">
+          <img id="phone-qr-img" alt="Phone camera LiveKit QR code" />
+          <span id="phone-cam-name" style="font-family:var(--mono); font-size:12px; color:var(--text);"></span>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px;">
+          <input id="phone-invite-url" class="invite-field" readonly onclick="this.select()" />
+          <button type="button" class="sm" onclick="copyPhoneInvite()">Copy</button>
+          <a id="phone-open-link" href="#" target="_blank" rel="noreferrer" style="color:var(--accent); font-size:12px; white-space:nowrap; text-decoration:none;">Open ↗</a>
+        </div>
+        <div id="phone-copy-status" style="font-size:11px; color:var(--green); min-height:15px;"></div>
+        <details style="margin-top:4px; font-size:12px; color:var(--muted);">
+          <summary style="cursor:pointer;">Manual LiveKit connection</summary>
+          <div style="display:grid; gap:6px; margin-top:8px;">
+            <div>LiveKit Server URL <input id="phone-server-url" class="invite-field" readonly onclick="this.select()" /></div>
+            <div>Publishing Token (1h) <input id="phone-pub-token" class="invite-field" readonly onclick="this.select()" /></div>
+          </div>
+        </details>
+      </div>
+      <div style="display:flex; justify-content:flex-end; margin-top:12px;">
+        <button type="button" class="sm" onclick="closePhoneModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      arms: [],
+      cameraKeys: "",
+      voiceState: { state: "disconnected", room: null },
+      events: [],
+      filter: "all",
+      room: null,
+      micMuted: false,
+      connected: false,
+      gateThreshold: Number(localStorage.getItem("rua_mic_gate") || "18"),
+      audioGate: null,
+      phoneArmId: null,
+      phoneInvite: null,
+    };
+
+    const els = {
+      chipVoiceModel: document.getElementById("chip-voice-model"),
+      chipAstraModel: document.getElementById("chip-astra-model"),
+      voiceDot: document.getElementById("voice-dot"),
+      voiceLabel: document.getElementById("voice-label"),
+      btnConnect: document.getElementById("btn-connect"),
+      micLabel: document.getElementById("mic-label"),
+      btnMute: document.getElementById("btn-mute"),
+      gateSlider: document.getElementById("gate-slider"),
+      gateValue: document.getElementById("gate-value"),
+      gateLevel: document.getElementById("gate-level"),
+      gateMarker: document.getElementById("gate-marker"),
+      btnStopAll: document.getElementById("btn-stop-all"),
+      btnObserveNow: document.getElementById("btn-observe-now"),
+      cameraGrid: document.getElementById("camera-grid"),
+      armsGrid: document.getElementById("arms-grid"),
+      armsCountChip: document.getElementById("arms-count-chip"),
+      feedList: document.getElementById("feed-list"),
+      chatForm: document.getElementById("chat-form"),
+      chatInput: document.getElementById("chat-input"),
+      audioSink: document.getElementById("audio-sink"),
+    };
+
+    function fmtTime(ts) {
+      const d = new Date((ts || Date.now() / 1000) * 1000);
+      return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function setVoicePill(mode) {
+      const m = (mode || "disconnected").toLowerCase();
+      els.voiceDot.className = "dot " + m;
+      els.voiceLabel.textContent = m;
+    }
+
+    function renderCameras(arms) {
+      const cams = [];
+      for (const arm of arms) {
+        if (!arm.online) continue;
+        for (const cam of arm.cameras || []) {
+          cams.push({ armId: arm.id, armLabel: arm.label, cam });
+        }
+      }
+      const keyStr = cams.map(c => `${c.armId}:${c.cam}`).join("|");
+      if (keyStr === state.cameraKeys) return;
+      state.cameraKeys = keyStr;
+
+      if (cams.length === 0) {
+        els.cameraGrid.innerHTML = `<div class="camera-empty">No online station cameras detected yet. Check that hebbian-rua-server is running with --camera.</div>`;
+        return;
+      }
+
+      els.cameraGrid.innerHTML = cams.map(({ armId, armLabel, cam }) => `
+        <div class="camera-card">
+          <img src="/api/cameras/${encodeURIComponent(armId)}/${encodeURIComponent(cam)}/stream" alt="${escapeHtml(cam)}" />
+          <div class="camera-overlay">
+            <span class="camera-badge"><span class="live-dot"></span> ${escapeHtml(armLabel)} · ${escapeHtml(cam)}</span>
+          </div>
+          <div class="camera-actions">
+            <button class="sm" onclick="quickObserve('${escapeHtml(armId)}', '${escapeHtml(cam)}')">Inspect View</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderArms(arms) {
+      const onlineCount = arms.filter(a => a.online).length;
+      els.armsCountChip.textContent = `${onlineCount} / ${arms.length} online`;
+
+      // Preserve any typed prompts across re-renders
+      const draftPrompts = {};
+      for (const arm of arms) {
+        const inp = document.getElementById(`prompt-${arm.id}`);
+        if (inp) draftPrompts[arm.id] = inp.value;
+      }
+
+      const cards = arms.map(arm => {
+        const mode = (arm.mode || "offline").toLowerCase();
+        const modeClass = `mode-${mode}`;
+        const xyz = arm.tool_position_mm ? `${arm.tool_position_mm[0]}, ${arm.tool_position_mm[1]}, ${arm.tool_position_mm[2]} mm` : "—";
+        const joints = arm.measured_joints ? arm.measured_joints.map(j => j.toFixed(2)).join(", ") : "—";
+        const gripPct = arm.gripper_opening != null ? Math.round(arm.gripper_opening * 100) : null;
+        const run = arm.active_run;
+
+        let runHtml = "";
+        if (run) {
+          const planHtml = (run.plan && run.plan.length)
+            ? `<ol class="plan-list">${run.plan.map(s => `<li class="${escapeHtml(s.status)}">${escapeHtml(s.text)}</li>`).join("")}</ol>`
+            : "";
+          const harnessLabel = run.harness === "point_and_pick" ? "Point & Pick" : "Raw RUA";
+          runHtml = `
+            <div class="run-box">
+              <div class="run-box-title">
+                <span>${escapeHtml(harnessLabel)} (${escapeHtml(run.model)}) · Step ${run.turn || 0}</span>
+                <span>${escapeHtml(run.status)}</span>
+              </div>
+              <div>${escapeHtml(run.instruction)}</div>
+              ${planHtml}
+            </div>
+          `;
+        }
+
+        const harness = arm.harness || "raw_rua";
+        const pnpNote = arm.point_and_pick_url
+          ? "GUI bridged"
+          : (arm.point_and_pick_ready ? "calibrated" : "needs wrist cal");
+        const faultHtml = (arm.fault || arm.error)
+          ? `<div class="fault-banner">${escapeHtml(arm.fault || arm.error)}</div>`
+          : "";
+
+        return `
+          <div class="arm-card">
+            <div class="arm-top">
+              <div>
+                <div class="arm-name">${escapeHtml(arm.label)}</div>
+                <div class="arm-sub">${escapeHtml(arm.robot || arm.id)} · ${escapeHtml(arm.station_url)}</div>
+              </div>
+              <span class="mode-badge ${modeClass}">${escapeHtml(mode)}</span>
+            </div>
+
+            ${faultHtml}
+
+            <div class="harness-row">
+              <span style="color: var(--muted);">Harness</span>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <select class="harness-select" onchange="setArmHarness('${escapeHtml(arm.id)}', this.value)">
+                  <option value="raw_rua" ${harness === "raw_rua" ? "selected" : ""}>raw_rua (Astra)</option>
+                  <option value="point_and_pick" ${harness === "point_and_pick" ? "selected" : ""}>point_and_pick (nhien · ${escapeHtml(pnpNote)})</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="metrics">
+              <div class="metric">
+                <div class="metric-label">Tool XYZ</div>
+                <div class="metric-val">${escapeHtml(xyz)}</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label">Gripper Opening</div>
+                <div class="metric-val">${gripPct != null ? gripPct + "%" : "—"}</div>
+                <div class="gripper-bar"><div class="gripper-fill" style="width:${gripPct ?? 0}%"></div></div>
+              </div>
+              <div class="metric" style="grid-column: span 2;">
+                <div class="metric-label">Joints (rad) · Lease: ${escapeHtml(arm.lease ? arm.lease.purpose : "free")}</div>
+                <div class="metric-val">${escapeHtml(joints)}</div>
+              </div>
+            </div>
+
+            ${runHtml}
+
+            <div class="arm-controls">
+              <button class="sm" onclick="armPower('${escapeHtml(arm.id)}', 'enable')" ${!arm.online ? "disabled" : ""}>Enable</button>
+              <button class="sm" onclick="armPower('${escapeHtml(arm.id)}', 'disable')" ${!arm.online ? "disabled" : ""}>Disable</button>
+              <button class="sm" onclick="openPhoneModal('${escapeHtml(arm.id)}', '${escapeHtml(arm.label)}')" ${!arm.online ? "disabled" : ""}>📱 Phone QR</button>
+              <button class="sm danger" onclick="stopArm('${escapeHtml(arm.id)}')">Stop</button>
+            </div>
+
+            <form class="arm-prompt-row" onsubmit="sendArmPrompt(event, '${escapeHtml(arm.id)}')">
+              <input type="text" id="prompt-${escapeHtml(arm.id)}" placeholder="Send direct task via ${escapeHtml(harness)} on ${escapeHtml(arm.id)}..." value="${escapeHtml(draftPrompts[arm.id] || "")}" />
+              <button type="submit" class="sm primary" ${!arm.online ? "disabled" : ""}>Run</button>
+            </form>
+          </div>
+        `;
+      });
+
+      if (arms.length === 1) {
+        cards.push(`
+          <div class="arm-card placeholder">
+            <div class="arm-name" style="color: var(--muted);">Arm 2 · Slot Ready</div>
+            <div style="font-size: 12px; line-height: 1.5;">
+              Connect a second SO-101 (via bimanual station or <code>--config arms.json</code>) and it will automatically appear here with its own camera stream, status, and tool routing.
+            </div>
+          </div>
+        `);
+      }
+
+      els.armsGrid.innerHTML = cards.join("");
+    }
+
+    function upsertEvent(ev) {
+      if (ev.type === "tool_call" && ev.data && ev.data.call_id) {
+        const idx = state.events.findIndex(
+          e => e.type === "tool_call" && e.data && e.data.call_id === ev.data.call_id
+        );
+        if (idx >= 0) {
+          state.events[idx] = ev;
+          return;
+        }
+      }
+      state.events.push(ev);
+      if (state.events.length > 200) state.events.shift();
+    }
+
+    function renderFeed() {
+      const filtered = state.events.filter(ev => {
+        if (state.filter === "tools") return ev.type === "tool_call" || ev.type === "astra_update" || ev.type === "voice_error";
+        if (state.filter === "chat") return ev.type === "transcript" || ev.type === "voice_error";
+        return ev.type === "transcript" || ev.type === "tool_call" || ev.type === "astra_update" || ev.type === "voice_error";
+      });
+
+      if (filtered.length === 0) {
+        els.feedList.innerHTML = `<div class="camera-empty">No activity yet. Click <strong>🎙 Start Voice</strong> below to talk to Gemini, or type a message above.</div>`;
+        return;
+      }
+
+      els.feedList.innerHTML = filtered.map(ev => {
+        const d = ev.data || {};
+        if (ev.type === "voice_error") {
+          return `
+            <div class="event-card voice-err">
+              <div class="event-meta">
+                <span class="event-tag">⚠ Voice Error</span>
+                <span>${fmtTime(ev.ts)}</span>
+              </div>
+              <div>${escapeHtml(d.message || "Unknown voice error")}</div>
+            </div>
+          `;
+        }
+        if (ev.type === "transcript") {
+          const isUser = d.role === "user";
+          return `
+            <div class="event-card ${isUser ? "user" : "assistant"}">
+              <div class="event-meta">
+                <span class="event-tag">${isUser ? "You" : "Gemini"}</span>
+                <span>${fmtTime(ev.ts)}</span>
+              </div>
+              <div>${escapeHtml(d.text)}</div>
+            </div>
+          `;
+        }
+        if (ev.type === "tool_call") {
+          const st = d.status || "started";
+          const argsStr = d.args && Object.keys(d.args).length ? JSON.stringify(d.args, null, 2) : "";
+          return `
+            <div class="event-card tool ${escapeHtml(st)}">
+              <div class="event-meta">
+                <span class="event-tag">⚙ ${escapeHtml(d.tool)}${d.arm_id ? " · " + escapeHtml(d.arm_id) : ""}</span>
+                <span>${escapeHtml(st)} · ${fmtTime(ev.ts)}</span>
+              </div>
+              ${argsStr ? `<div class="event-json">${escapeHtml(argsStr)}</div>` : ""}
+              ${d.result ? `<div class="event-json" style="color:#a7f3d0;">${escapeHtml(d.result)}</div>` : ""}
+            </div>
+          `;
+        }
+        if (ev.type === "astra_update") {
+          const detail = d.tool_detail && d.tool_detail.text ? d.tool_detail.text : "";
+          const badge = d.harness === "point_and_pick" ? "🎯 Point & Pick" : "🤖 Raw RUA";
+          return `
+            <div class="event-card astra">
+              <div class="event-meta">
+                <span class="event-tag">${badge} · ${escapeHtml(d.arm_id || "arm")} (run ${escapeHtml(d.run_id || "")})</span>
+                <span>${fmtTime(ev.ts)}</span>
+              </div>
+              <div>${escapeHtml(d.message || d.summary || "")}</div>
+              ${detail ? `<div class="event-json">${escapeHtml(detail)}</div>` : ""}
+            </div>
+          `;
+        }
+        return "";
+      }).join("");
+
+      els.feedList.scrollTop = els.feedList.scrollHeight;
+    }
+
+    // API actions
+    async function armPower(armId, action) {
+      try {
+        const res = await fetch(`/api/arms/${encodeURIComponent(armId)}/${action}`, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok || data.ok === false) {
+          alert(`Arm ${action} failed: ${data.error || data.detail || JSON.stringify(data)}`);
+        }
+      } catch (err) {
+        alert(`Error: ${err.message}`);
+      }
+    }
+    window.armPower = armPower;
+
+    async function setArmHarness(armId, harness) {
+      try {
+        const res = await fetch(`/api/arms/${encodeURIComponent(armId)}/harness`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ harness }),
+        });
+        const data = await res.json();
+        if (!res.ok || data.ok === false) {
+          alert(`Failed to switch harness: ${data.error || JSON.stringify(data)}`);
+        }
+      } catch (err) {
+        alert(`Error: ${err.message}`);
+      }
+    }
+    window.setArmHarness = setArmHarness;
+
+    function updatePhoneLivePill() {
+      const pill = document.getElementById("phone-live-pill");
+      if (!pill || !state.phoneArmId || !state.phoneInvite) return;
+      const arm = state.arms.find(a => a.id === state.phoneArmId);
+      const camName = state.phoneInvite.camera_name;
+      const live = Boolean(arm && arm.cameras && arm.cameras.includes(camName));
+      pill.textContent = live ? `Streaming (${camName})` : "Waiting for phone...";
+      pill.style.color = live ? "#4ade80" : "var(--muted)";
+      pill.style.borderColor = live ? "rgba(34, 197, 94, 0.5)" : "var(--border)";
+    }
+
+    async function openPhoneModal(armId, armLabel) {
+      state.phoneArmId = armId;
+      document.getElementById("phone-modal-title").textContent = `Phone Camera (LiveKit QR) · ${armLabel || armId}`;
+      document.getElementById("phone-error").style.display = "none";
+      document.getElementById("phone-copy-status").textContent = "";
+      document.getElementById("phone-modal").classList.add("open");
+      if (!state.phoneInvite || state.phoneInvite.arm_id !== armId) {
+        await requestPhoneInvite();
+      } else {
+        updatePhoneLivePill();
+      }
+    }
+    window.openPhoneModal = openPhoneModal;
+
+    function closePhoneModal() {
+      document.getElementById("phone-modal").classList.remove("open");
+    }
+    window.closePhoneModal = closePhoneModal;
+
+    async function requestPhoneInvite() {
+      if (!state.phoneArmId) return;
+      const label = (document.getElementById("phone-label-input").value || "scene").trim();
+      const btn = document.getElementById("btn-create-invite");
+      const errBox = document.getElementById("phone-error");
+      const body = document.getElementById("phone-invite-body");
+      btn.disabled = true;
+      errBox.style.display = "none";
+      try {
+        const res = await fetch(`/api/arms/${encodeURIComponent(state.phoneArmId)}/phone-invite`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          body.style.display = "none";
+          errBox.textContent = data.error || "Failed to create LiveKit phone invite.";
+          errBox.style.display = "block";
+          return;
+        }
+        const inv = data.invite;
+        state.phoneInvite = inv;
+        document.getElementById("phone-qr-img").src = inv.qr_code_image || "";
+        document.getElementById("phone-cam-name").textContent = `Streams as ${inv.camera_name} (valid 1 hour)`;
+        document.getElementById("phone-invite-url").value = inv.url || "";
+        document.getElementById("phone-open-link").href = inv.url || "#";
+        document.getElementById("phone-server-url").value = inv.server_url || "";
+        document.getElementById("phone-pub-token").value = inv.publishing_token || "";
+        body.style.display = "block";
+        updatePhoneLivePill();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.style.display = "block";
+      } finally {
+        btn.disabled = false;
+      }
+    }
+    window.requestPhoneInvite = requestPhoneInvite;
+
+    async function copyPhoneInvite() {
+      const url = document.getElementById("phone-invite-url").value;
+      if (!url) return;
+      await navigator.clipboard.writeText(url);
+      document.getElementById("phone-copy-status").textContent = "Invite link copied to clipboard!";
+    }
+    window.copyPhoneInvite = copyPhoneInvite;
+
+    async function stopArm(armId) {
+      await fetch("/api/tools/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ arm_id: armId || null }),
+      });
+    }
+    window.stopArm = stopArm;
+
+    async function sendArmPrompt(e, armId) {
+      e.preventDefault();
+      const inp = document.getElementById(`prompt-${armId}`);
+      const instruction = (inp.value || "").trim();
+      if (!instruction) return;
+      inp.value = "";
+      const res = await fetch("/api/tools/arm-task", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ arm_id: armId, instruction, emit_tool_event: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) alert(data.error || "Failed to start task");
+    }
+    window.sendArmPrompt = sendArmPrompt;
+
+    async function quickObserve(armId = null, camera = null) {
+      const question = "Describe what is currently visible in the workspace and where the objects are.";
+      await fetch("/api/tools/observe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question,
+          arm_id: armId,
+          cameras: camera ? [camera] : [],
+          emit_tool_event: true,
+        }),
+      });
+    }
+    window.quickObserve = quickObserve;
+
+    function syncGateUI() {
+      els.gateSlider.value = String(state.gateThreshold);
+      els.gateValue.textContent = String(state.gateThreshold);
+      const pct = Math.min(100, Math.max(0, (state.gateThreshold / 60) * 100));
+      els.gateMarker.style.left = pct + "%";
+    }
+    syncGateUI();
+
+    els.gateSlider.addEventListener("input", () => {
+      state.gateThreshold = Number(els.gateSlider.value);
+      localStorage.setItem("rua_mic_gate", String(state.gateThreshold));
+      syncGateUI();
+    });
+
+    function teardownAudioGate() {
+      if (!state.audioGate) return;
+      const g = state.audioGate;
+      state.audioGate = null;
+      if (g.timer) clearInterval(g.timer);
+      if (g.rawStream) g.rawStream.getTracks().forEach(t => t.stop());
+      if (g.audioCtx) g.audioCtx.close().catch(() => {});
+      els.gateLevel.style.width = "0%";
+      els.gateLevel.classList.remove("open");
+    }
+
+    async function createGatedMicTrack() {
+      const rawStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const source = audioCtx.createMediaStreamSource(rawStream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      const gain = audioCtx.createGain();
+      gain.gain.value = 0.0;
+      const dest = audioCtx.createMediaStreamDestination();
+
+      source.connect(analyser);
+      analyser.connect(gain);
+      gain.connect(dest);
+
+      const samples = new Float32Array(analyser.fftSize);
+      let holdUntil = 0;
+      let isOpen = false;
+      const HOLD_MS = 550;
+
+      const timer = setInterval(() => {
+        analyser.getFloatTimeDomainData(samples);
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i];
+        const rms = Math.sqrt(sumSq / samples.length);
+        // Scale RMS onto 0..60 meter range (typical room noise 1-10, close speech 18-55)
+        const level = Math.min(60, rms * 220);
+        const now = performance.now();
+
+        if (!state.micMuted && level >= state.gateThreshold) {
+          holdUntil = now + HOLD_MS;
+          if (!isOpen) {
+            isOpen = true;
+            gain.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.012);
+          }
+        } else if (state.micMuted || now > holdUntil) {
+          if (isOpen) {
+            isOpen = false;
+            gain.gain.setTargetAtTime(0.0, audioCtx.currentTime, 0.03);
+          }
+        }
+
+        els.gateLevel.style.width = Math.min(100, (level / 60) * 100) + "%";
+        els.gateLevel.classList.toggle("open", isOpen && !state.micMuted);
+      }, 30);
+
+      state.audioGate = { rawStream, audioCtx, gain, dest, timer };
+      return dest.stream.getAudioTracks()[0];
+    }
+
+    // LiveKit voice connection
+    async function toggleConnect() {
+      if (state.connected && state.room) {
+        await state.room.disconnect();
+        return;
+      }
+      const LK = window.LivekitClient;
+      if (!LK) {
+        alert("livekit-client.umd.js did not load.");
+        return;
+      }
+
+      els.btnConnect.disabled = true;
+      setVoicePill("connecting");
+      try {
+        const tokenRes = await fetch("/api/token", { method: "POST" });
+        const tokenData = await tokenRes.json();
+        if (!tokenRes.ok) throw new Error(tokenData.error || "Could not mint LiveKit token");
+
+        const gatedTrack = await createGatedMicTrack();
+
+        const room = new LK.Room({
+          adaptiveStream: true,
+          dynacast: true,
+        });
+
+        room.on(LK.RoomEvent.TrackSubscribed, (track) => {
+          if (track.kind === LK.Track.Kind.Audio) {
+            const audioEl = track.attach();
+            audioEl.autoplay = true;
+            els.audioSink.appendChild(audioEl);
+          }
+        });
+        room.on(LK.RoomEvent.TrackUnsubscribed, (track) => {
+          track.detach().forEach(el => el.remove());
+        });
+        room.on(LK.RoomEvent.Disconnected, () => {
+          teardownAudioGate();
+          state.connected = false;
+          state.room = null;
+          state.micMuted = false;
+          els.btnConnect.classList.remove("live");
+          els.micLabel.textContent = "Start Voice";
+          els.btnMute.style.display = "none";
+          els.btnMute.textContent = "Mute";
+          setVoicePill("disconnected");
+        });
+
+        await room.connect(tokenData.url, tokenData.token);
+        await room.startAudio();
+        await room.localParticipant.publishTrack(gatedTrack, {
+          name: "microphone",
+          source: LK.Track.Source.Microphone,
+        });
+
+        state.room = room;
+        state.connected = true;
+        state.micMuted = false;
+        els.btnConnect.classList.add("live");
+        els.micLabel.textContent = "Voice Live · Stop";
+        els.btnMute.style.display = "inline-block";
+        els.btnMute.textContent = "Mute";
+        setVoicePill("listening");
+      } catch (err) {
+        teardownAudioGate();
+        setVoicePill("disconnected");
+        els.btnConnect.classList.remove("live");
+        els.micLabel.textContent = "Start Voice";
+        alert("LiveKit connect failed: " + err.message);
+      } finally {
+        els.btnConnect.disabled = false;
+      }
+    }
+
+    async function toggleMute() {
+      if (!state.room) return;
+      state.micMuted = !state.micMuted;
+      if (state.audioGate && state.audioGate.gain) {
+        state.audioGate.gain.gain.setTargetAtTime(
+          state.micMuted ? 0.0 : 0.0,
+          state.audioGate.audioCtx.currentTime,
+          0.01
+        );
+      }
+      els.btnMute.textContent = state.micMuted ? "Unmute" : "Mute";
+      els.micLabel.textContent = state.micMuted ? "Mic Muted · Stop" : "Voice Live · Stop";
+    }
+
+    // Event handlers
+    els.btnConnect.addEventListener("click", toggleConnect);
+    els.btnMute.addEventListener("click", toggleMute);
+    els.btnStopAll.addEventListener("click", () => stopArm(null));
+    els.btnObserveNow.addEventListener("click", () => quickObserve());
+
+    document.querySelectorAll(".tabs button[data-filter]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tabs button[data-filter]").forEach(b => b.classList.remove("active-tab"));
+        btn.classList.add("active-tab");
+        state.filter = btn.dataset.filter;
+        renderFeed();
+      });
+    });
+
+    document.getElementById("btn-clear-history").addEventListener("click", async () => {
+      const wasConnected = state.connected && state.room;
+      if (wasConnected) {
+        await state.room.disconnect();
+      }
+      await fetch("/api/history/clear", { method: "POST" });
+      state.events = [];
+      renderFeed();
+      if (wasConnected) {
+        await toggleConnect();
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        stopArm(null);
+      }
+    });
+
+    els.chatForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = (els.chatInput.value || "").trim();
+      if (!text) return;
+      els.chatInput.value = "";
+
+      if (state.connected && state.room) {
+        try {
+          await state.room.localParticipant.sendText(text, { topic: "lk.chat" });
+          upsertEvent({ type: "transcript", ts: Date.now() / 1000, data: { role: "user", text, final: true } });
+          renderFeed();
+          return;
+        } catch (err) {
+          console.warn("sendText failed, falling back to observe:", err);
+        }
+      }
+      // Route typed messages to the full Gemini orchestrator (same prompt + all 4 tools as voice)
+      await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+    });
+
+    // Initial load + SSE
+    async function boot() {
+      try {
+        const res = await fetch("/api/state");
+        const initial = await res.json();
+        if (initial.config) {
+          els.chipVoiceModel.textContent = initial.config.gemini_live_model;
+          els.chipAstraModel.textContent = initial.config.astra_model;
+        }
+        state.arms = initial.arms || [];
+        renderCameras(state.arms);
+        renderArms(state.arms);
+        if (initial.voice_state && initial.voice_state.state) {
+          setVoicePill(initial.voice_state.state);
+        }
+        for (const ev of initial.events || []) upsertEvent(ev);
+        renderFeed();
+      } catch (err) {
+        console.error("Initial state fetch failed:", err);
+      }
+
+      const es = new EventSource("/api/events");
+      es.onmessage = (msg) => {
+        const ev = JSON.parse(msg.data);
+        if (ev.type === "snapshot") {
+          state.arms = ev.data.arms || [];
+          renderCameras(state.arms);
+          renderArms(state.arms);
+          if (ev.data.voice_state) setVoicePill(ev.data.voice_state.state);
+          return;
+        }
+        if (ev.type === "arm_state") {
+          state.arms = ev.data.arms || [];
+          renderCameras(state.arms);
+          renderArms(state.arms);
+          updatePhoneLivePill();
+          return;
+        }
+        if (ev.type === "voice_state") {
+          setVoicePill(ev.data.state);
+          return;
+        }
+        if (ev.type === "history_cleared") {
+          state.events = [];
+          renderFeed();
+          return;
+        }
+        upsertEvent(ev);
+        renderFeed();
+      };
+    }
+
+    boot();
+  </script>
+</body>
+</html>

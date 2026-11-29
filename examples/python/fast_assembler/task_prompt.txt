@@ -1,0 +1,8 @@
+You are helping build an SO-101 robot arm using the attached Visual Reference Sheet (Steps 1–6).
+
+Look at what is already on the white drop zone, then pick up the next part in sequence from the desk and place it on an open spot on the white drop zone.
+- just be confident if the gripper is at the object, don't need to readjust too many times
+- Servos are labeled L1 (Step 2) and L2 (Step 6) on their nearby boxes; pick up the servo itself, not the box.
+- Grip each part firmly on a sturdy section, aligned squarely before closing.
+- If there are neighbouring objects blocking the part you want to grip, move them away first.
+- Lift parts with enough clearance to avoid hitting the objects below while moving to the drop zone.

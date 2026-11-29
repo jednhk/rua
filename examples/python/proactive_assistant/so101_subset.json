@@ -1,0 +1,86 @@
+{
+  "name": "so101-assembly-subset",
+  "description": "Focused 5-step SO-101 robot arm assembly subset for proactive part staging and handovers. Edit needed_item, cues, and staging_hint to match the parts on your desk.",
+  "steps": [
+    {
+      "id": "step-1-base-motor1",
+      "order": 1,
+      "title": "Base housing and Motor 1 (Shoulder Pan)",
+      "needed_item": "STS3215 servo motor 1 (shoulder pan)",
+      "tinkering_cues": [
+        "Human places or holds the 3D-printed SO-101 base housing on the workspace",
+        "Human inspects the base motor pocket or aligns mounting screws near the base",
+        "Human picks up a hex driver or screwdriver while holding the base piece"
+      ],
+      "completion_cues": [
+        "Servo motor 1 is seated flush inside the base housing with its output horn facing upward",
+        "Base motor mounting screws are fastened and the base rests flat on the desk"
+      ],
+      "staging_hint": "Front-left desk zone: STS3215 servo labeled ID 1 with short servo horn."
+    },
+    {
+      "id": "step-2-shoulder-motor2",
+      "order": 2,
+      "title": "Shoulder pan bracket and Motor 2 (Shoulder Lift)",
+      "needed_item": "shoulder pan bracket and STS3215 servo motor 2 (shoulder lift)",
+      "tinkering_cues": [
+        "Human aligns the servo horn on motor 1 or tests rotation of the base joint",
+        "Human positions or inspects the shoulder pan turntable area above the base",
+        "Human prepares fasteners above the installed base motor"
+      ],
+      "completion_cues": [
+        "Shoulder pan bracket is secured onto motor 1's horn",
+        "Servo motor 2 is mounted inside the shoulder lift bracket facing sideways"
+      ],
+      "staging_hint": "Left-center desk zone: 3D-printed shoulder pan bracket paired with servo labeled ID 2."
+    },
+    {
+      "id": "step-3-upper-arm-motor3",
+      "order": 3,
+      "title": "Upper arm link and Motor 3 (Elbow Flex)",
+      "needed_item": "upper arm link and STS3215 servo motor 3 (elbow flex)",
+      "tinkering_cues": [
+        "Human tightens or aligns the shoulder lift horn on motor 2",
+        "Human checks the shoulder pitch clearance or routes the servo cable upward from motor 2",
+        "Human prepares fasteners at the shoulder lift joint for the upper arm"
+      ],
+      "completion_cues": [
+        "Long upper arm link is fastened to motor 2's horn",
+        "Servo motor 3 is mounted at the distal elbow end of the upper arm link"
+      ],
+      "staging_hint": "Center desk zone: long 3D-printed upper arm link alongside servo labeled ID 3."
+    },
+    {
+      "id": "step-4-forearm-wrist-motors4-5",
+      "order": 4,
+      "title": "Forearm, wrist, and Motors 4-5 (Wrist Flex and Roll)",
+      "needed_item": "forearm link with STS3215 wrist motors 4 and 5",
+      "tinkering_cues": [
+        "Human mounts or checks the elbow horn on motor 3",
+        "Human routes the daisy-chain servo cable past the elbow joint",
+        "Human holds the upper arm steady while preparing to attach the forearm and wrist section"
+      ],
+      "completion_cues": [
+        "Forearm link is attached to motor 3 at the elbow",
+        "Wrist flex motor 4 and wrist roll motor 5 are mounted in the wrist housing"
+      ],
+      "staging_hint": "Center-right desk zone: forearm/wrist 3D-printed link with servos labeled ID 4 and ID 5."
+    },
+    {
+      "id": "step-5-gripper-motor6",
+      "order": 5,
+      "title": "Gripper assembly and Motor 6 (Gripper Jaw)",
+      "needed_item": "gripper jaw assembly and STS3215 servo motor 6",
+      "tinkering_cues": [
+        "Human attaches or aligns the wrist roll horn on motor 5",
+        "Human checks wrist flex and roll cable slack at the end of the forearm",
+        "Human prepares the tip of the wrist to mount the end effector"
+      ],
+      "completion_cues": [
+        "Gripper body, moving jaw, and motor 6 are secured to motor 5's wrist roll horn",
+        "The full 6-motor SO-101 arm stands assembled from base to gripper"
+      ],
+      "staging_hint": "Front-right desk zone: 3D-printed gripper jaws paired with servo labeled ID 6."
+    }
+  ]
+}

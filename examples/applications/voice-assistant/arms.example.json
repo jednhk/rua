@@ -1,0 +1,22 @@
+{
+  "arms": [
+    {
+      "id": "arm1",
+      "label": "Arm 1 (Raw RUA · Astra)",
+      "station_url": "http://127.0.0.1:8792",
+      "arm_name": "arm",
+      "cameras": ["usb"],
+      "harness": "raw_rua"
+    },
+    {
+      "id": "arm2",
+      "label": "Arm 2 (Point & Pick · nhien)",
+      "station_url": "http://127.0.0.1:8794",
+      "arm_name": "arm",
+      "cameras": ["wrist"],
+      "harness": "point_and_pick",
+      "calibration_path": "../point-and-pick/calibration/real_config.json",
+      "point_and_pick_url": null
+    }
+  ]
+}

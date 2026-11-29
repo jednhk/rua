@@ -44,7 +44,6 @@ from point_and_pick.rigid_transforms import invert
 from point_and_pick.scene_camera import FIXED_POSE
 from point_and_pick.shared_context import ContextItem
 from point_and_pick.skills.arm import (
-    TRAVEL_SPEED_RAD_S,
     ArmContext,
     object_geometry,
     same_thing,
@@ -72,10 +71,12 @@ def _within_urdf_limits(kinematics: ArmKinematics, joints: list[float]) -> bool:
     return bool(np.all(arr >= kinematics.lower) and np.all(arr <= kinematics.upper))
 
 
-SWEEP_DEG = (-80.0, -40.0, 0.0, 40.0, 80.0)
-"""Base turns for the survey photos (+ = the robot's left). The wrist camera
-sees ~66 deg across, so these overlap by about 25 deg and cover the front 180."""
+SWEEP_DEG = (0.0,)
+"""Deprecated horizontal sweep angles kept as 0 deg only (no 180-deg base sweep)."""
 PAN = 0
+WRIST_FLEX = 3
+PITCH_SCAN_DEG = (0.0, 18.0, -18.0)
+"""Vertical camera tilt offsets (deg below horizontal: + = steeper down/closer, - = flatter/further)."""
 PAN_AXIS_XY_M = np.array([0.0388, 0.0])
 SURVEY_STALE_S = 300.0
 """An older survey is redone before it is trusted to find something."""
@@ -89,6 +90,11 @@ AT_POSE_RAD = 0.015
 REACH_M = (0.08, 0.12, 0.16)
 HEIGHT_M = (0.22, 0.26, 0.30)
 AIM_AT_M = (0.30, 0.38, 0.46)
+# Highest back search pose: pulled closer to the base and higher for a wide view
+# when an item isn't visible in the standard observe pose.
+HIGH_REACH_M = (0.03, 0.06, 0.10)
+HIGH_HEIGHT_M = (0.30, 0.34, 0.38, 0.42)
+HIGH_AIM_AT_M = (0.20, 0.28, 0.36)
 JAW_YAWS_RAD = (0.0, math.pi / 2, -math.pi / 2, math.pi)
 MIN_SURVEY_HEIGHT_M = 0.16
 UPRIGHT_MIN = 0.7
@@ -312,43 +318,183 @@ async def go_high(ctx: ArmContext, keep_turn: bool = True) -> SkillResult | None
     return await go_observe(ctx, angle)
 
 
-async def sweep(ctx: ArmContext) -> Survey | SkillResult:
-    """Survey the front half: base turns at the survey pose, one photo each,
-    one vision-model call for all of them."""
-    survey = await survey_pose(ctx)
-    if isinstance(survey, str):
-        return SkillResult.error(survey)
-    failed = await go_high(ctx, keep_turn=True)
+def _camera_tilt_deg(
+    ctx: ArmContext, kinematics: ArmKinematics, joints: list[float]
+) -> float:
+    """Optical-axis downward pitch in degrees below horizontal (90 = straight down)."""
+    world_from_camera = kinematics.world_from_tool(joints) @ ctx.calibration.tool_from_camera
+    return math.degrees(math.asin(float(np.clip(-world_from_camera[2, 2], -1.0, 1.0))))
+
+
+def with_pitch_offset(
+    ctx: ArmContext,
+    kinematics: ArmKinematics,
+    base_joints: list[float],
+    delta_tilt_deg: float,
+) -> list[float] | None:
+    """Adjust only wrist_flex so camera downward tilt shifts by `delta_tilt_deg`
+    (+ = pitch steeper down/closer, - = pitch flatter/further), staying in URDF limits."""
+    if abs(delta_tilt_deg) < 1e-3:
+        return list(base_joints)
+    base_tilt = _camera_tilt_deg(ctx, kinematics, base_joints)
+    want_tilt = max(15.0, min(85.0, base_tilt + delta_tilt_deg))
+    low = float(kinematics.lower[WRIST_FLEX]) + 0.02
+    high = float(kinematics.upper[WRIST_FLEX]) - 0.02
+    best_joints: list[float] | None = None
+    best_err = float("inf")
+    for angle in np.linspace(low, high, 49):
+        trial = list(base_joints)
+        trial[WRIST_FLEX] = float(angle)
+        tilt = _camera_tilt_deg(ctx, kinematics, trial)
+        err = abs(tilt - want_tilt)
+        if err < best_err:
+            best_err = err
+            best_joints = trial
+    if best_joints is None:
+        return None
+    if abs(best_joints[WRIST_FLEX] - base_joints[WRIST_FLEX]) < math.radians(4.0):
+        return None
+    return best_joints
+
+
+def pitch_scan_poses(
+    ctx: ArmContext, kinematics: ArmKinematics, base_joints: list[float]
+) -> list[tuple[str, list[float]]]:
+    """Ordered vertical camera scan poses at a fixed high base pose:
+    center, pitched steeper down (closer/under), pitched flatter up (further)."""
+    labels = {0.0: "high center", 18.0: "pitched down (closer)", -18.0: "pitched up (further)"}
+    poses: list[tuple[str, list[float]]] = []
+    seen_flex: list[float] = []
+    for delta in PITCH_SCAN_DEG:
+        candidate = with_pitch_offset(ctx, kinematics, base_joints, delta)
+        if candidate is None:
+            continue
+        if any(abs(candidate[WRIST_FLEX] - prev) < math.radians(4.0) for prev in seen_flex):
+            continue
+        seen_flex.append(candidate[WRIST_FLEX])
+        poses.append((labels.get(delta, f"pitch {delta:+.0f} deg"), candidate))
+    return poses
+
+
+async def high_search_pose(ctx: ArmContext) -> list[float] | str:
+    """Find the highest, pulled-back pose looking down at the table straight ahead.
+    Falls back to `survey_pose` if no higher reachable pose exists."""
+    cached = getattr(ctx, "_high_search_pose", None)
+    if isinstance(cached, list) and len(cached) == 5:
+        return list(cached)
+
+    kinematics = await ctx.kinematics()
+    candidates, details = [], {}
+    for reach, height, aim_x, yaw in product(
+        HIGH_REACH_M, HIGH_HEIGHT_M, HIGH_AIM_AT_M, JAW_YAWS_RAD
+    ):
+        position = np.array([PAN_AXIS_XY_M[0] + reach, 0.0, height])
+        aim = np.array([aim_x, 0.0, 0.0]) - position
+        aim /= np.linalg.norm(aim)
+        candidate_id = str(uuid.uuid4())
+        candidates.append(
+            PosePreviewCandidate(
+                id=candidate_id,
+                pose=PreviewPose(
+                    position=[float(v) for v in position],
+                    orientation=GraspOrientation(
+                        approach=ApproachDirection([float(v) for v in aim]),
+                        jaw_yaw_radians=yaw,
+                    ),
+                ),
+            )
+        )
+        details[candidate_id] = np.array([aim_x, 0.0, 0.0])
+
+    results = (await ctx.station.arm(ctx.arm).preview_poses(candidates)).results
+    best: tuple[float, list[float]] | None = None
+    for result in results:
+        if result.answer.status != "projected":
+            continue
+        outcome = result.answer.projection.outcome
+        if not isinstance(outcome, ProjectedPoseOutcome):
+            continue
+        joints = list(outcome.pose.joints)
+        tool = kinematics.world_from_tool(joints)
+        z_height = float(tool[2, 3])
+        if z_height < MIN_SURVEY_HEIGHT_M:
+            continue
+        upright = _upright_roll(ctx, kinematics, joints, details[result.id])
+        if upright is None:
+            continue
+        _, upright_joints = upright
+        # Strongly prioritize maximum height and being pulled back close to the base.
+        reach_xy = float(np.hypot(tool[0, 3] - PAN_AXIS_XY_M[0], tool[1, 3]))
+        score = -2.0 * z_height + 0.8 * reach_xy
+        if best is None or score < best[0]:
+            best = (score, upright_joints)
+
+    if best is None:
+        return await survey_pose(ctx)
+    straight = with_turn(kinematics, best[1], 0.0) or best[1]
+    ctx._high_search_pose = list(straight)  # type: ignore[attr-defined]
+    return straight
+
+
+async def move_to_pose_safely(
+    ctx: ArmContext, target: list[float]
+) -> SkillResult | None:
+    """Move to a target joint pose while checking table clearance along the path."""
+    kinematics = await ctx.kinematics()
+    failed = await ctx.clear_of_table()
     if failed is not None:
         return failed
+    current = np.array(await ctx.joints())
+    if float(np.max(np.abs(current - np.array(target)))) <= AT_POSE_RAD:
+        return None
+    lowest = min(
+        float(
+            kinematics.world_from_tool(
+                current + k / 30 * (np.array(target) - current)
+            )[2, 3]
+        )
+        for k in range(31)
+    )
+    if lowest < PATH_MIN_Z_M:
+        return SkillResult.error(
+            f"the path would take the fingertips to {lowest * 1000:.0f} mm",
+            hint="raise the arm first",
+        )
+    return await ctx.travel(target)
+
+
+async def sweep(ctx: ArmContext) -> Survey | SkillResult:
+    """Inspect the table in front of the arm from the highest pulled-back pose,
+    pitching the wrist camera down/up (no 180-degree horizontal base sweep)."""
+    high_joints = await high_search_pose(ctx)
+    if isinstance(high_joints, str):
+        return SkillResult.error(high_joints)
     kinematics = await ctx.kinematics()
-    views: list[tuple[float, list[float], PosedFrame]] = []
-    for turn in SWEEP_DEG:
-        joints = with_turn(kinematics, survey, turn)
-        if joints is None:
-            continue
-        failed = await ctx.move(joints, max_speed_rad_s=TRAVEL_SPEED_RAD_S)
+    scan_poses = pitch_scan_poses(ctx, kinematics, high_joints)
+    if not scan_poses:
+        return SkillResult.error("no valid high search pose is within joint limits")
+    views: list[tuple[str, float, list[float], PosedFrame]] = []
+    for label, joints in scan_poses:
+        failed = await move_to_pose_safely(ctx, joints)
         if failed is not None:
             return failed
-        views.append((turn, joints, await ctx.wrist_frame()))
-    if not views:
-        return SkillResult.error("no survey turn is within the base's limits")
+        turn_deg = math.degrees(heading_of(kinematics, joints))
+        views.append((label, turn_deg, joints, await ctx.wrist_frame()))
     objects, seconds = await ctx.finder.list_views(
         [
-            (f"Turned {turn:+.0f} deg (+ = robot's left).", frame.image_bgr)
-            for turn, _, frame in views
+            (f"High front view ({label}).", frame.image_bgr)
+            for label, _, _, frame in views
         ]
     )
-    result = Survey(time.time(), list(survey), model_seconds=seconds)
-    result.frames = [(turn, frame) for turn, _, frame in views]
+    result = Survey(time.time(), list(high_joints), model_seconds=seconds)
+    result.frames = [(turn_deg, frame) for _, turn_deg, _, frame in views]
     for found in objects:
-        result.items.append(_item(ctx, kinematics, views[found.view], found))
-    # End facing straight ahead, ready for the next request.
-    straight = with_turn(kinematics, survey, 0.0)
-    if straight is not None:
-        failed = await ctx.move(straight, max_speed_rad_s=TRAVEL_SPEED_RAD_S)
-        if failed is not None:
-            return failed
+        _, turn_deg, joints, frame = views[found.view]
+        result.items.append(_item(ctx, kinematics, (turn_deg, joints, frame), found))
+    # End at the centered high pose ready for the next action.
+    failed = await move_to_pose_safely(ctx, high_joints)
+    if failed is not None:
+        return failed
     ctx.workspace = result
     shared = getattr(ctx, "shared", None)
     if shared is not None:

@@ -87,8 +87,10 @@ person gestures or types a request:
 Tool selection & safety rules:
 - High-level Point and Pick skills (prefer these for visual table picks, drops,
   and workspace surveys because they ground calibrated pixel rays and check grip):
-  - `observe_workspace` sweeps the front 180° from the observe pose and stores
-    items in the shared context (`context_read` reads it without moving).
+  - `observe_workspace` moves back and up to the highest pose and tilts the
+    wrist camera down/up to inspect the workspace in front of the arm (no
+    180° sweep) and stores items in the shared context (`context_read` reads it
+    without moving).
   - `find_item` locates an item with the wrist camera without picking it.
   - `locate` detects a bounding box and table position in the current wrist view
     (read-only; do not call `locate` before a pick).

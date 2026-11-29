@@ -33,8 +33,8 @@ loop_deadline_seconds = 0.2
 # static_margin_radians before the controller trips. Measure lag on each arm
 # from target and measured joint angles at the intended operating speeds.
 # The static margin is the error allowed at rest.
-following_lag_seconds = 0.11
-static_margin_radians = 0.1
+following_lag_seconds = 0.16
+static_margin_radians = 0.15
 # Allow a small loaded-servo residual at the target; validate on each arm.
 settled_error_radians = 0.05
 # A move is done once the arm has stayed within the tolerance for the dwell, about
@@ -71,11 +71,11 @@ hold_limit_seconds = 30
 # cap is a conservative starting value tested on one arm.
 closed_position_radians = 0.0
 open_position_radians = 1.5
-force_fraction = 0.1
+force_fraction = 0.5
 position_tolerance_radians = 0.03
 contact_dwell_seconds = 0.2
 
 [effort]
 # Present_Load magnitude, at 80 % of rated load.
 unit = "percent_of_rated_load"
-joint_effort_limits = [80.0, 80.0, 80.0, 80.0, 80.0]
+joint_effort_limits = [90.0, 90.0, 80.0, 90.0, 80.0]
