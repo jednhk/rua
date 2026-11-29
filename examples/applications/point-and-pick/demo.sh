@@ -30,6 +30,18 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 [[ -n "${LIVEKIT_URL:-}" ]] || echo "warning: no LIVEKIT_URL in $ENV_FILE; the iPhone can't join" >&2
 
+# Git-ignored files a fresh checkout lacks: fetch the hand model, insist on the camera calibration.
+if [[ ! -f "$APP/models/hand_landmarker.task" ]]; then
+    echo "downloading the MediaPipe hand model..."
+    mkdir -p "$APP/models"
+    curl -sL -o "$APP/models/hand_landmarker.task" \
+        https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+fi
+if [[ ! -f "$APP/calibration/wrist_camera.json" ]]; then
+    echo "missing $APP/calibration/wrist_camera.json (wrist camera calibration; see DEMO_HANDOFF.md)" >&2
+    exit 1
+fi
+
 pids=()
 cleanup() {
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done

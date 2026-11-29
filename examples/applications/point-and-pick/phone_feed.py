@@ -56,6 +56,10 @@ class PhoneFeed:
             print(f"(no QR image: {error})")
         return link
 
+    def viewer_link(self) -> str:
+        """Watch-only link to the room on the same camera page (subscribe-only token)."""
+        return PHONE_PAGE + "#" + urllib.parse.urlencode({"url": self.url, "token": self._token(f"viewer-{uuid.uuid4().hex[:4]}", False)})
+
     async def start(self) -> None:
         """Join the room as a viewer and keep the newest phone frame."""
         from livekit import rtc
