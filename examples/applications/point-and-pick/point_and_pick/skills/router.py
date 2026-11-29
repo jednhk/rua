@@ -135,6 +135,9 @@ class SkillRouter:
         assert self.robot is not None
         if call.name in MOVING_ROBOT_TOOLS:
             async with self._motion:
+                if not expected_revisions and expected_revision is None:
+                    obs = await self.observe()
+                    expected_revisions = obs.revisions
                 (result,) = await self.robot.execute(
                     [call],
                     expected_revision=expected_revision,

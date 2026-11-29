@@ -141,12 +141,31 @@ async def find_located(
         if attempt == 1 or wrist_age is None or wrist_age > SURVEY_STALE_S:
             if surveyed:
                 break
+            _log(
+                ctx, f"Find: {description!r} not in this view; surveying -80 to +80 deg"
+            )
             result = await sweep(ctx)
             if isinstance(result, SkillResult):
                 return result
             surveyed = True
+            _log(
+                ctx,
+                "Find: the survey saw "
+                + (
+                    ", ".join(
+                        f"{i.label} ({i.angle_deg:+.0f} deg)"
+                        for i in result.items
+                        if i.angle_deg is not None
+                    )
+                    or "nothing"
+                ),
+            )
         entry = shared.find(description)
         if entry is not None:
+            _log(
+                ctx,
+                f"Find: turning to {entry.angle_deg:+.0f} deg, where {entry.label!r} was seen",
+            )
             failed = await go_observe(ctx, entry.angle_deg)
             if failed is not None:
                 return failed
@@ -157,6 +176,7 @@ async def find_located(
                     f"turned to {entry.angle_deg:+.0f} deg, where the "
                     f"{entry.source} camera saw {entry.label!r}",
                 )
+    _log(ctx, f"Find: {description!r} isn't in the survey either")
     return SkillResult.error(
         f"can't find {description!r}",
         context=shared.by_angle(),
@@ -237,3 +257,10 @@ def _found(found: Located, how: str) -> SkillResult:
         {"found": True, "how": how, **found.summary()},
         cameras={"wrist": found.frame.jpeg},
     )
+
+
+def _log(ctx: ArmContext, line: str) -> None:
+    """A progress line for the operator (the GUI's log), if anyone listens."""
+    log = getattr(ctx, "motion_log", None)
+    if log is not None:
+        log(line)

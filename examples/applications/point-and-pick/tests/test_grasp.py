@@ -107,7 +107,10 @@ class GraspTests(unittest.IsolatedAsyncioTestCase):
                 async def state() -> SimpleNamespace:
                     return SimpleNamespace(gripper_opening=0.25)
 
-                arm = SimpleNamespace(set_gripper=close, state=state)
+                async def stop() -> SimpleNamespace:
+                    return SimpleNamespace(outcome=ResultOutcome.COMPLETED)
+
+                arm = SimpleNamespace(set_gripper=close, state=state, stop=stop)
                 ctx = cast(
                     ArmContext,
                     SimpleNamespace(
@@ -120,7 +123,8 @@ class GraspTests(unittest.IsolatedAsyncioTestCase):
                 result = await grasp.TrackNPickTop(ctx)._press_and_close("roll", plan)
                 self.assertEqual(result, 0.25)
                 self.assertEqual(len(moves), expected_moves)
-                self.assertEqual(openings, [0.0])
+                # Closed again once to confirm the jaw had stopped at 0.25.
+                self.assertEqual(openings, [0.0, 0.0])
 
     async def test_centred_recheck_keeps_outer_roll_width_and_height(self) -> None:
         plan = await self.make_plan()

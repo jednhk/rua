@@ -26,6 +26,7 @@ Every move is capped at 0.5 rad/s and checked; a trip, fault or interruption
 halts. After a miss it opens and backs out to the pre-grasp pose.
 """
 
+import asyncio
 import json
 import time
 from collections.abc import Mapping
@@ -57,6 +58,7 @@ from point_and_pick.skills.arm import (
 )
 from point_and_pick.skills.base import Skill, SkillInput, SkillResult
 from point_and_pick.skills.survey import find_located
+from point_and_pick.workspace import SURVEY_STALE_S
 
 REFINE_LIMIT_M = 0.04
 PRE_GRASP_REFINE_LIMIT_M = 0.06
@@ -85,7 +87,18 @@ DEFAULT_WIDTH_M = 0.04
 MIN_PLAN_WIDTH_M = 0.02
 MAX_PLAN_WIDTH_M = 0.05
 """Assumed when the view gives no width."""
+WIDEN_STEP_M = 0.02
+"""After the fingers stop on top of an object: plan the gap this much wider, once."""
+MAX_WIDENED_WIDTH_M = 0.09
+WIDE_EVIDENCE_M = 0.015
+"""The pre-grasp view must read the object this much wider than planned to widen early."""
 CLOSED = 0.0
+CLOSE_ROUNDS = 5
+"""Close commands at most, while the jaw keeps closing between them."""
+CLOSE_SETTLE_S = 0.3
+CLOSE_STILL = 0.01
+"""Opening change (0-1) below which the jaw has stopped: it can't close more."""
+FULLY_CLOSED = 0.02
 TABLE_CLEARANCE_M = 0.015
 """Lowest grip height: the table guard allows 10 mm, and the fingers reach a
 little below the tool point."""
@@ -255,6 +268,7 @@ class _GraspSkill(Skill[GraspInput]):
             return SkillResult.error(grip_z, located=found.summary())
         grip = _with_height(found.best_point_m, grip_z)
         half_width = _planning_half_width(found.width_m)
+        force_centred = bool(args.part is not None or found.lying_flat)
         grasp = await plan_grasp(
             ctx.station,
             ctx.arm,
@@ -264,7 +278,8 @@ class _GraspSkill(Skill[GraspInput]):
             args.fixed_jaw,
             _rim_wall(args),
             object_height_m=found.best_height_m,
-            force_centred=args.part is not None,
+            force_centred=force_centred,
+            neighbours=_neighbours(ctx, grip),
         )
         if isinstance(grasp, str):
             other = "track_n_pick_side" if self.kind == "top" else "track_n_pick_top"
@@ -287,6 +302,8 @@ class _GraspSkill(Skill[GraspInput]):
                     "grip": grip.tolist(),
                     "half_width": half_width,
                     "object_height_m": found.best_height_m,
+                    "force_centred": force_centred,
+                    "grasp_plan": grasp,
                 },
             )
         )
@@ -332,19 +349,28 @@ class _GraspSkill(Skill[GraspInput]):
         if failed is not None:
             return _stage(failed, "planned")
 
-        # 1. Plan from the dry run's position (no hover stop: the pre-grasp
-        # view below is closer and corrects sideways and forward, and it
-        # refuses large mismatches; a separate hover look doubled the work).
-        grasp = await plan_grasp(
-            ctx.station,
-            ctx.arm,
-            self.kind,
-            np.array(plan.payload["grip"], dtype=float),  # type: ignore[arg-type]
-            half_width,
-            args.fixed_jaw,
-            _rim_wall(args),
-            object_height_m=cast(float | None, plan.payload["object_height_m"]),
-            force_centred=args.part is not None,
+        # 1. Reuse the GraspPlan solved during the dry run (only re-solve if
+        # an external caller built a Plan without `grasp_plan`).
+        force_centred = bool(plan.payload.get("force_centred", args.part is not None))
+        cached_grasp = plan.payload.get("grasp_plan")
+        grasp = (
+            cached_grasp
+            if isinstance(cached_grasp, GraspPlan)
+            else await plan_grasp(
+                ctx.station,
+                ctx.arm,
+                self.kind,
+                np.array(plan.payload["grip"], dtype=float),  # type: ignore[arg-type]
+                half_width,
+                args.fixed_jaw,
+                _rim_wall(args),
+                object_height_m=cast(float | None, plan.payload["object_height_m"]),
+                force_centred=force_centred,
+                neighbours=_neighbours(
+                    ctx,
+                    np.array(plan.payload["grip"], dtype=float),  # type: ignore[arg-type]
+                ),
+            )
         )
         if isinstance(grasp, str):
             return SkillResult.error(grasp, stage_reached="planned")
@@ -368,8 +394,14 @@ class _GraspSkill(Skill[GraspInput]):
             return corrected
         grasp, correction_mm, half_width = corrected
 
-        # 5. In along the approach.
+        # 5. In along the approach; if a centred close's fingers stop short
+        # (on top of something wider than planned), once more 2 cm wider.
         failed = await self._move_in(grasp)
+        if failed is not None and _stopped_on_top(failed, grasp):
+            wider = await self._widen(label, grasp, half_width, args)
+            if wider is not None:
+                grasp, half_width = wider
+                failed = await self._move_in(grasp)
         if failed is not None:
             return failed
 
@@ -384,6 +416,9 @@ class _GraspSkill(Skill[GraspInput]):
         if failed is not None:
             return _stage(failed, "closed")
         held = await _measured_opening(ctx)
+        # The object stood on the table and was gripped this high: that much
+        # of it hangs below the fingertips, which a drop uses to place it.
+        ctx.held_hang_m = float(max(grasp.grip_m[2], 0.0))
         frame = await ctx.wrist_frame()
         return SkillResult(
             {
@@ -399,6 +434,49 @@ class _GraspSkill(Skill[GraspInput]):
             },
             cameras={"wrist": frame.jpeg},
         )
+
+    async def _widen(
+        self, label: str, grasp: GraspPlan, half_width: float, args: GraspInput
+    ) -> tuple[GraspPlan, float] | None:
+        """After the fingers stopped short on top of the object and backed out
+        to the pre-grasp pose: re-plan with the gap WIDEN_STEP_M wider and go to
+        its pre-grasp pose. None (the failure stands) if that can't be done.
+
+        Widths are capped at MAX_PLAN_WIDTH_M because vision widths run wide,
+        and a 70 mm tin then got a 69.5 mm gap: the fingertips came down on its
+        top. Stopping short there is real evidence it is wider, so one retry
+        (an exception to "no automatic retries") opens 2 cm more."""
+        ctx = self._ctx
+        wider = half_width + WIDEN_STEP_M / 2
+        if 2 * wider > MAX_WIDENED_WIDTH_M:
+            return None
+        regrasp = await plan_grasp(
+            ctx.station,
+            ctx.arm,
+            self.kind,
+            grasp.object_m,
+            wider,
+            args.fixed_jaw,
+            _rim_wall(args),
+            object_height_m=grasp.object_height_m,
+            force_centred=True,
+            neighbours=_neighbours(ctx, grasp.object_m),
+            # The fixed jaw stays where it was; all the extra goes to the moving
+            # jaw's side (centring the wider gap moved the fixed jaw out too).
+            moving_jaw_extra_m=wider - getattr(self, "_first_half_width", half_width),
+        )
+        if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
+            return None
+        if await _gripper(ctx, regrasp.opening) is not None:
+            return None
+        if await ctx.move(regrasp.path[0]) is not None:
+            return None
+        self._note(
+            f"fingers stopped on top of {label!r}: widened the gap "
+            f"{WIDEN_STEP_M * 1000:.0f} mm on the moving jaw's side (open to "
+            f"{regrasp.opening:.2f}) and went in again"
+        )
+        return regrasp, wider
 
     async def _move_in(self, grasp: GraspPlan) -> SkillResult | None:
         """Along the approach to the grip pose; on stopping short, back out."""
@@ -433,15 +511,39 @@ class _GraspSkill(Skill[GraspInput]):
             if pressed is not None and pressed.halt:
                 return _stage(pressed, "approach")
             # Stopping short here is expected: the jaw met the object.
-        closed = await ctx.lease.arm(ctx.arm).set_gripper(CLOSED)
-        if closed.outcome in HALT_OUTCOMES:
-            return SkillResult(
-                {"error": f"gripper {closed.outcome}: stop and inspect"},
-                is_error=True,
-                halt=True,
-                interrupted=closed.outcome is ResultOutcome.INTERRUPTED,
-            )
-        return await self._gripper_opening(closed)
+        # Close until the jaw can't close any more. The station ends a close on
+        # "contact" (the jaw still for a moment short of its target), and a
+        # jaw that paused mid-way (seen in the simulator at 0.358) ended it with
+        # nothing between the fingers. So close, let it settle, read the
+        # encoder; while the reading still moved, reset the contact latch with
+        # stop() (the station ignores same-side goals after a contact) and
+        # close again. Done when the reading stops changing or it is shut.
+        previous: float | None = None
+        opening: float | None = None
+        for attempt in range(CLOSE_ROUNDS):
+            if attempt:
+                stopped = await ctx.station.arm(ctx.arm).stop()
+                if stopped.outcome in HALT_OUTCOMES:
+                    return _stage(
+                        check_move(stopped) or SkillResult.error("stop failed"),
+                        "closing",
+                    )
+            closed = await ctx.lease.arm(ctx.arm).set_gripper(CLOSED)
+            if closed.outcome in HALT_OUTCOMES:
+                return SkillResult(
+                    {"error": f"gripper {closed.outcome}: stop and inspect"},
+                    is_error=True,
+                    halt=True,
+                    interrupted=closed.outcome is ResultOutcome.INTERRUPTED,
+                )
+            await asyncio.sleep(CLOSE_SETTLE_S)
+            opening = await self._gripper_opening(closed)
+            if opening is None or opening <= FULLY_CLOSED:
+                break
+            if previous is not None and abs(opening - previous) < CLOSE_STILL:
+                break
+            previous = opening
+        return opening
 
     async def _centre(
         self, label: str, grasp: GraspPlan, half_width: float, args: GraspInput
@@ -451,6 +553,8 @@ class _GraspSkill(Skill[GraspInput]):
         Returns the grasp to use, the sideways correction (mm) and the half
         width, or the failure."""
         ctx = self._ctx
+        # Widening keeps the fixed jaw where this first width put it.
+        self._first_half_width = half_width
         stepped = await self._step_forward_while_beyond_view(
             label, grasp, half_width, args
         )
@@ -484,6 +588,23 @@ class _GraspSkill(Skill[GraspInput]):
             or args.rim_wall_mm is not None
             else float(np.clip(width / 2, MIN_HALF_WIDTH_M, half_width))
         )
+        # A centred close keeps its planned width against narrower readings (a
+        # ring's row reads one wall), but a clearly wider reading is evidence:
+        # a 70 mm tin read 82-95 mm here, the 50 mm-capped plan's 69.5 mm gap
+        # landed the fingers on its top and once tripped shoulder_lift. Widen
+        # now, on the moving jaw's side, instead of waiting for that contact.
+        if (
+            grasp.strategy == "centred"
+            and args.rim_wall_mm is None
+            and width is not None
+            and width > 2 * half_width + WIDE_EVIDENCE_M
+            and 2 * half_width + WIDEN_STEP_M <= MAX_WIDENED_WIDTH_M
+        ):
+            new_half_width = half_width + WIDEN_STEP_M / 2
+            self._note(
+                f"it reads {width * 1000:.0f} mm wide, wider than planned: gap "
+                f"{WIDEN_STEP_M * 1000:.0f} mm wider on the moving jaw's side"
+            )
         if (
             abs(sideways) <= CENTRE_TOLERANCE_M
             and abs(forward) <= CENTRE_TOLERANCE_M
@@ -511,7 +632,13 @@ class _GraspSkill(Skill[GraspInput]):
             args.fixed_jaw,
             _rim_wall(args),
             object_height_m=grasp.object_height_m,
-            force_centred=args.part is not None,
+            force_centred=bool(
+                args.part is not None
+                or (grasp.strategy == "centred" and args.rim_wall_mm is None)
+                or getattr(ctx, "lying_flat", {}).get(label, False)
+            ),
+            neighbours=_neighbours(ctx, corrected),
+            moving_jaw_extra_m=max(0.0, new_half_width - self._first_half_width),
         )
         if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
             return SkillResult.error(
@@ -540,7 +667,7 @@ class _GraspSkill(Skill[GraspInput]):
         # Returns the last sighting from the final pose too, so the pre-grasp
         # measurement doesn't ask the vision model again (it looked twice).
         for _ in range(MAX_FORWARD_STEPS):
-            found = await locate(ctx, Target(label=label), rebox=True)
+            found = await locate(ctx, Target(label=label), rebox=False)
             if isinstance(found, str):
                 return grasp, None
             if not _beyond_far_edge(ctx, found, grasp):
@@ -556,7 +683,12 @@ class _GraspSkill(Skill[GraspInput]):
                 args.fixed_jaw,
                 _rim_wall(args),
                 object_height_m=grasp.object_height_m,
-                force_centred=args.part is not None,
+                force_centred=bool(
+                    args.part is not None
+                    or (grasp.strategy == "centred" and args.rim_wall_mm is None)
+                    or getattr(ctx, "lying_flat", {}).get(label, False)
+                ),
+                neighbours=_neighbours(ctx, moved),
             )
             if isinstance(regrasp, str) or _largest_jump(regrasp.path) > JUMP_LIMIT_RAD:
                 return SkillResult.error(
@@ -592,7 +724,7 @@ class _GraspSkill(Skill[GraspInput]):
         found = (
             seen
             if seen is not None
-            else await locate(self._ctx, Target(label=label), rebox=True)
+            else await locate(self._ctx, Target(label=label), rebox=False)
         )
         if isinstance(found, str):
             return None
@@ -744,6 +876,15 @@ def _largest_jump(path: list[list[float]]) -> float:
     return float(np.max(np.abs(np.diff(np.array(path), axis=0))))
 
 
+def _stopped_on_top(failed: SkillResult, grasp: GraspPlan) -> bool:
+    """A centred close whose approach stopped short (not a trip or fault)."""
+    return (
+        grasp.strategy == "centred"
+        and not failed.halt
+        and "stopped_short" in str(failed.data.get("error", ""))
+    )
+
+
 def _planning_half_width(width_m: float | None) -> float:
     """Half the width to plan with. Vision widths are rough and mostly too
     wide (the cap, 70 mm, is common); too wide is the harmful error (the jaw
@@ -877,3 +1018,35 @@ def _forward_offset(ctx: ArmContext, found: Located, grasp: GraspPlan) -> float:
         return 0.0
     _, forward_cm = np.linalg.solve(jacobian, centre_px - p[0])
     return float(forward_cm) * 0.01
+
+
+NEIGHBOUR_RANGE_M = 0.15
+FLAT_PLACE_WORDS = frozenset(
+    {"paper", "sheet", "mat", "board", "checkerboard", "table", "pad"}
+)
+
+
+def _neighbours(ctx: ArmContext, object_m: np.ndarray) -> list[np.ndarray]:
+    """Other objects near `object_m`, from the wrist survey in the shared context.
+
+    For the grasp planner's jaw-side choice. Rough positions (1-5 cm) are
+    enough for that. Skipped: the object itself (within 4 cm), flat places the
+    gripper body passes over (paper, mats), anything over NEIGHBOUR_RANGE_M
+    away, and surveys older than SURVEY_STALE_S (the sim and the real arm share
+    the context file)."""
+    shared = getattr(ctx, "shared", None)
+    items = getattr(shared, "items", None) or []
+    now = time.time()
+    found: list[np.ndarray] = []
+    for item in items:
+        if item.source != "wrist" or item.table_mm is None:
+            continue
+        if now - item.seen_unix_s > SURVEY_STALE_S:
+            continue
+        if set(item.label.lower().replace("-", " ").split()) & FLAT_PLACE_WORDS:
+            continue
+        point = np.array([item.table_mm[0] / 1000, item.table_mm[1] / 1000, 0.0])
+        distance = float(np.linalg.norm((point - object_m)[:2]))
+        if 0.04 < distance <= NEIGHBOUR_RANGE_M:
+            found.append(point)
+    return found

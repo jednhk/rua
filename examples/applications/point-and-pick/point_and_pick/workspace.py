@@ -81,6 +81,8 @@ SURVEY_STALE_S = 300.0
 """An older survey is redone before it is trusted to find something."""
 PATH_MIN_Z_M = 0.05
 """The move to the survey pose must keep the fingertips this high."""
+AT_POSE_RAD = 0.015
+"""Skip commanding a move to the observe pose when every joint is already this close."""
 
 # Survey pose search: tool this far out from the pan axis and this high,
 # aimed at a point this far out on the table.
@@ -271,6 +273,8 @@ async def go_observe(ctx: ArmContext, angle_deg: float) -> SkillResult | None:
         if failed is not None:
             return failed
         current = np.array(await ctx.joints())
+        if float(np.max(np.abs(current - np.array(target)))) <= AT_POSE_RAD:
+            return None
         lowest = min(
             float(
                 kinematics.world_from_tool(

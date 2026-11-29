@@ -1,0 +1,13 @@
+# Point and Pick's simulated arm: the MuJoCo fixture's profile with a firmer grip.
+#
+# The shared SO-101 profile caps the gripper at force_fraction 0.1, which in the
+# simulator is 0.29 N m (of the gripper actuator's 2.94). At that the simulated
+# jaw stalled mid-way on its own damping and friction (read as contact at 0.354
+# with nothing held) and a held 40 mm block slipped out while the arm moved.
+# 0.3 (the ceiling the station allows a real arm's gripper.toml override) still
+# let blocks slip in testing, so it was doubled to 0.6 (1.76 N m).
+extends = ["so101-sim-only-no-real-arm", "so101-soft-gripper-camera-assembly"]
+name = "so101-mujoco"  # same as the fixture profile, so nothing downstream changes
+
+[gripper]
+force_fraction = 0.6

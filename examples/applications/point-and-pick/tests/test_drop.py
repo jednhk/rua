@@ -54,3 +54,44 @@ def test_table_words() -> None:
         assert drop.is_table(label), label
     for label in ("checkerboard paper", "table tennis ball", "red tape roll", ""):
         assert not drop.is_table(label), label
+
+
+def test_release_height_places_after_a_pick() -> None:
+    # Gripped 15 mm up: the object hangs 15 mm below the fingertips.
+    assert drop.release_height_mm(None, 0.015) == 15 + drop.PLACE_CLEARANCE_MM
+    # Nothing recorded: the old drop height.
+    assert drop.release_height_mm(None, None) == drop.DEFAULT_DROP_HEIGHT_MM
+    # Asked for explicitly: as asked.
+    assert drop.release_height_mm(60, 0.015) == 60
+
+
+def test_jaw_side_avoids_a_close_neighbour() -> None:
+    from point_and_pick.grasp_pose import sides_by_clearance, sideways_unit
+
+    block = np.array([0.21, 0.0, 0.015])
+    left = sideways_unit(block)  # +1 side
+    # A cylinder 75 mm to the +1 side: the +1 body would hit it, so -1 first.
+    cylinder = block + 0.075 * left
+    assert sides_by_clearance(block, 0.02, (1.0, -1.0), [cylinder]) == (-1.0, 1.0)
+    # Far away: keep the preferred (camera on top) order.
+    far = block + 0.3 * left
+    assert sides_by_clearance(block, 0.02, (1.0, -1.0), [far]) == (1.0, -1.0)
+    # A side asked for explicitly is never swapped.
+    assert sides_by_clearance(block, 0.02, (1.0,), [cylinder]) == (1.0,)
+
+
+def test_widen_only_after_a_centred_close_stops_short() -> None:
+    from types import SimpleNamespace
+
+    from point_and_pick.skills.base import SkillResult
+    from point_and_pick.skills.grasp import _stopped_on_top
+
+    short = SkillResult.error("move stopped_short", detail="something is in the way")
+    centred = SimpleNamespace(strategy="centred")
+    pressed = SimpleNamespace(strategy="offset_and_press")
+    assert _stopped_on_top(short, centred)  # type: ignore[arg-type]
+    assert not _stopped_on_top(short, pressed)  # type: ignore[arg-type]
+    tripped = SkillResult({"error": "move stopped_short"}, is_error=True, halt=True)
+    assert not _stopped_on_top(tripped, centred)  # type: ignore[arg-type]
+    rejected = SkillResult.error("move rejected")
+    assert not _stopped_on_top(rejected, centred)  # type: ignore[arg-type]

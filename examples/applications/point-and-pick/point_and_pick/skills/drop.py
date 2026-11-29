@@ -14,9 +14,12 @@ find ("the checkerboard paper", "the white tape roll"), in one agent call:
   4. travel above the target, go straight down at the contact speed, open,
      check it opened, lift away, and return to the observe pose.
 
-The release point is the tool point (the fingertips) drop_height_mm above the
-target's top: what is held hangs a little below the fingertips, so the
-default leaves room for it.
+Placing, not dropping: a pick records how far the object hangs below the
+fingertips (it gripped that high above the table, the object standing on it),
+and the drop releases with the fingertips that much plus PLACE_CLEARANCE_MM
+above the target's top, so the object is let go about 5 mm above the surface
+(it used to fall from 40 mm). Without a recorded hang it releases at
+DEFAULT_DROP_HEIGHT_MM; drop_height_mm overrides both.
 """
 
 import numpy as np
@@ -47,6 +50,9 @@ DROP_ABOVE_M = 0.08
 """Start straight down from this far above the release point."""
 RELEASE_OPENING = 0.7
 DEFAULT_DROP_HEIGHT_MM = 40
+"""Release height (fingertips above the target's top) when the hang is unknown."""
+PLACE_CLEARANCE_MM = 5
+"""Placing: the object's bottom this far above the surface when it is let go."""
 
 
 TABLE_WORDS = frozenset({"table", "platform", "ground", "floor", "desk", "surface"})
@@ -77,13 +83,15 @@ class DropInput(SkillInput):
             "robot's left), e.g. to put it on the table to one side."
         ),
     )
-    drop_height_mm: int = Field(
-        DEFAULT_DROP_HEIGHT_MM,
-        ge=15,
+    drop_height_mm: int | None = Field(
+        None,
+        ge=0,
         le=200,
         description=(
-            "Release this far above the target's top (mm), measured at the "
-            "fingertips; what is held hangs a little below them."
+            "Release with the fingertips this far above the target's top (mm). "
+            "Leave unset to place it: after a pick, it releases with the object's "
+            "bottom about PLACE_CLEARANCE_MM above the surface; otherwise "
+            f"{DEFAULT_DROP_HEIGHT_MM} mm."
         ),
     )
 
@@ -114,7 +122,8 @@ class _DropSkill(Skill[DropInput]):
         if isinstance(where, SkillResult):
             return where
         label, how, point, top, summary = where
-        release = np.array([point[0], point[1], top + args.drop_height_mm / 1000])
+        height_mm = release_height_mm(args.drop_height_mm, ctx.held_hang_m)
+        release = np.array([point[0], point[1], top + height_mm / 1000])
         plan = await _plan_drop(ctx, self.kind, release)
         if isinstance(plan, str):
             return SkillResult.error(plan, located=summary)
@@ -133,8 +142,10 @@ class _DropSkill(Skill[DropInput]):
         failed = await _gripper(ctx, RELEASE_OPENING)
         if failed is not None:
             return _stage(failed, "releasing", trace)
+        ctx.held_hang_m = None
         trace.append(
-            f"released {args.drop_height_mm} mm above it, fingers {tilt} deg from straight down"
+            f"released with the fingertips {height_mm} mm above it, fingers "
+            f"{tilt} deg from straight down"
         )
         failed = await ctx.move(lift, max_speed_rad_s=CONTACT_SPEED_RAD_S)
         if failed is not None:
@@ -256,3 +267,14 @@ def table_spot(ctx: ArmContext, frame: PosedFrame) -> np.ndarray | None:
     return _cast(
         ctx.calibration, frame.tool, (float(matrix[0, 2]), float(matrix[1, 2]))
     )
+
+
+def release_height_mm(asked_mm: int | None, hang_m: float | None) -> int:
+    """Fingertips above the target's top at release: as asked; else placed
+    (what hangs below the fingertips plus PLACE_CLEARANCE_MM); else the
+    default drop height."""
+    if asked_mm is not None:
+        return asked_mm
+    if hang_m is not None:
+        return round(hang_m * 1000) + PLACE_CLEARANCE_MM
+    return DEFAULT_DROP_HEIGHT_MM

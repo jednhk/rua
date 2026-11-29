@@ -16,16 +16,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, cast
 
 from hebbian_rua import RobotTools
 from hebbian_rua.client.llm.types import RobotToolResult
+from point_and_pick.sdk_fallback import run_sdk_fallback
 from point_and_pick.skills.events import AgentEvent, EventQueue
-from point_and_pick.skills.router import SkillRouter
+from point_and_pick.skills.router import DEFAULT_ROBOT_TOOLS, SkillRouter
+from point_and_pick.skills.sequence import format_skill_reply
 
 if TYPE_CHECKING:
+    from google import genai
     from google.genai import types as genai_types
     from google.genai.client import AsyncClient as GeminiAsyncClient
     from openai import AsyncOpenAI
@@ -33,13 +37,28 @@ if TYPE_CHECKING:
     from hebbian_rua.client.llm.openai import OpenAIRobotTools
 
 AgentProvider = Literal["gemini", "openai"]
-ThinkingChoice = Literal["minimal", "low", "medium", "high"]
+ThinkingChoice = Literal["low", "medium", "high", "xhigh"]
 
 DEFAULT_PROVIDER: AgentProvider = "gemini"
 DEFAULT_MODEL = "gemini-4-carbon"
-DEFAULT_THINKING_LEVEL: ThinkingChoice = "medium"
+SDK_FALLBACK = os.environ.get("POINT_AND_PICK_SDK_FALLBACK", "1") != "0"
+"""After a skill fails (not a halt), try once with direct SDK control (sdk_fallback.py)."""
+DEFAULT_THINKING_LEVEL: ThinkingChoice = "low"
 MAX_ROUNDS = 12
 """Enough for list, look/preview and pick/sequence with verification."""
+
+TERMINAL_SKILLS = frozenset(
+    {
+        "track_n_pick_top",
+        "track_n_pick_side",
+        "track_n_drop_top",
+        "track_n_drop_side",
+        "pick_and_drop",
+        "observe_workspace",
+        "find_item",
+        "go_observe",
+    }
+)
 
 INSTRUCTIONS = """\
 You control an SO-101 robot arm next to a person at a desk through both high-level
@@ -69,6 +88,8 @@ Tool selection & safety rules:
     Decline items wider than ~60 mm, too heavy, fragile, or open liquids.
   - `track_n_drop_top` and `track_n_drop_side` place a held object onto a named
     target or `"table"` (with optional `angle_deg`, + = robot's left).
+  - `pick_and_drop` picks up `target` and immediately drops it onto/into
+    `drop_target` in a single tool call when both pick and place are requested.
 - Direct Hebbian SDK tools (`preview_pose`, `action_sequence`, `move_arms`,
   `set_arm_gripper`, `observe`, `stop`):
   - Use these whenever you want direct Cartesian or joint control, custom
@@ -118,6 +139,7 @@ class AgentLoop:
         self.log = log
         self._previous: str | None = None
         self._gemini_history: list[genai_types.Content] = []
+        self._gemini_cache: tuple[str, int, genai.Client] | None = None
         self._stop = threading.Event()
 
     def reset(self) -> None:
@@ -127,15 +149,48 @@ class AgentLoop:
 
     async def handle(self, event: AgentEvent) -> str:
         """Run the model on one event until it stops calling tools."""
+        self._event_text = event.text()
         if self.provider == "gemini":
             return await self._handle_gemini(event)
         return await self._handle_openai(event)
 
+    async def _with_fallback(self, tool: str, failure: str) -> str:
+        """After a skill failed (not a halt): once, direct SDK control with the
+        fallback model, following Hebbian's harness (sdk_fallback.py). Failed
+        direct SDK calls aren't handed to it again."""
+        robot = self.router.robot
+        if not SDK_FALLBACK or robot is None or tool in DEFAULT_ROBOT_TOOLS:
+            return failure
+        summary, halted = await run_sdk_fallback(
+            robot.station,
+            robot.lease,
+            robot.arm,
+            list(robot.cameras),
+            getattr(self, "_event_text", ""),
+            failure,
+            log=self.log,
+        )
+        if halted:
+            return f"Stopped: a call halted. Inspect the arm before continuing. ({failure}; {summary})"
+        return f"{failure} | {summary}"
+
     async def _initial_revisions_and_state(self) -> tuple[dict[str, int], str]:
-        if self.router.robot is None:
+        robot = self.router.robot
+        if robot is None:
             return {}, ""
-        observation = await self.router.observe()
-        return dict(observation.revisions), observation.text
+        # Read lightweight arm state directly (~2 ms) instead of capturing and
+        # base64-encoding camera JPEGs via `/observations` before every turn.
+        state = await robot.station.arm(robot.arm).state()
+        tool_mm = (
+            [round(v * 1000, 1) for v in state.tool.position]
+            if state.tool is not None
+            else None
+        )
+        summary = (
+            f"arm={robot.arm} mode={state.mode} tool_mm={tool_mm} "
+            f"gripper_opening={state.gripper_opening} trip={state.active_trip}"
+        )
+        return {}, summary
 
     async def _refresh_revisions(
         self,
@@ -145,11 +200,8 @@ class AgentLoop:
     ) -> dict[str, int]:
         if observed is not None:
             return dict(observed)
-        if self.router.robot is not None and any(
-            self.router.moves_arm_call(r.call.name) for r in results
-        ):
-            fresh = await self.router.observe()
-            return dict(fresh.revisions)
+        if any(self.router.moves_arm_call(r.call.name) for r in results):
+            return {}
         return revisions
 
     def _log_results(self, results: list[RobotToolResult]) -> None:
@@ -157,8 +209,22 @@ class AgentLoop:
             flag = "HALT " if result.halt else "ERROR " if result.is_error else ""
             self.log(f"  result {result.call.name} => {flag}{result.text[:300]}")
 
+    def _gemini_aio(self) -> GeminiAsyncClient:
+        import os
+
+        from google import genai as genai_mod
+
+        key = os.environ.get("GEMINI_API_KEY", "")
+        loop_id = id(asyncio.get_running_loop())
+        if (
+            self._gemini_cache is None
+            or self._gemini_cache[0] != key
+            or self._gemini_cache[1] != loop_id
+        ):
+            self._gemini_cache = (key, loop_id, genai_mod.Client())
+        return self._gemini_cache[2].aio
+
     async def _handle_gemini(self, event: AgentEvent) -> str:
-        from google import genai
         from google.genai import types
 
         from hebbian_rua.client.llm.gemini import GeminiRobotTools
@@ -175,69 +241,44 @@ class AgentLoop:
             ),
             thinking_config=thinking_cfg,
         )
-        async with genai.Client().aio as client:
-            for _ in range(self.max_rounds):
-                response = await client.models.generate_content(
-                    model=self.model,
-                    contents=self._gemini_history,
-                    config=base_config,
-                )
-                turn = await adapter.execute(response, expected_revisions=revisions)
-                self._gemini_history.extend(turn.messages)
-                if not turn.results:
-                    return (response.text or "").strip()
-                self._log_results(turn.results)
-                if turn.should_stop:
-                    await self._close_turn_gemini(
-                        client,
-                        thinking_cfg,
-                        "A call halted the arm: stop. Say in one sentence what happened.",
-                    )
-                    return "Stopped: a call halted. Inspect the arm before continuing."
-                if any(result.is_error for result in turn.results):
-                    return await self._close_turn_gemini(
-                        client,
-                        thinking_cfg,
-                        "The action failed. Do not retry or call any tools. Briefly report the failure.",
-                    )
-                revisions = await self._refresh_revisions(
-                    revisions, turn.observed_revisions, turn.results
-                )
-            summary = await self._close_turn_gemini(
-                client,
-                thinking_cfg,
-                "Out of tool rounds for this request: don't call tools. "
-                "Say in one sentence where things stand.",
+        aio = self._gemini_aio()
+        for _ in range(self.max_rounds):
+            response = await aio.models.generate_content(
+                model=self.model,
+                contents=self._gemini_history,
+                config=base_config,
             )
-        return f"Stopped after {self.max_rounds} tool rounds: {summary}"
+            turn = await adapter.execute(response, expected_revisions=revisions)
+            self._gemini_history.extend(turn.messages)
+            if not turn.results:
+                return (response.text or "").strip()
+            self._log_results(turn.results)
+            if turn.should_stop:
+                msg = "Stopped: a call halted. Inspect the arm before continuing."
+                self._append_gemini_model_text(msg)
+                return msg
+            failed = next((r for r in turn.results if r.is_error), None)
+            if failed is not None:
+                msg = _format_tool_result(failed)
+                self._append_gemini_model_text(msg)
+                return await self._with_fallback(failed.call.name, msg)
+            if all(r.call.name in TERMINAL_SKILLS for r in turn.results):
+                msg = " ".join(_format_tool_result(r) for r in turn.results)
+                self._append_gemini_model_text(msg)
+                return msg
+            revisions = await self._refresh_revisions(
+                revisions, turn.observed_revisions, turn.results
+            )
+        msg = f"Stopped after {self.max_rounds} tool rounds."
+        self._append_gemini_model_text(msg)
+        return msg
 
-    async def _close_turn_gemini(
-        self,
-        client: GeminiAsyncClient,
-        thinking_cfg: genai_types.ThinkingConfig | None,
-        note: str,
-    ) -> str:
+    def _append_gemini_model_text(self, text: str) -> None:
         from google.genai import types
 
         self._gemini_history.append(
-            types.Content(role="user", parts=[types.Part.from_text(text=note)])
+            types.Content(role="model", parts=[types.Part.from_text(text=text)])
         )
-        response = await client.models.generate_content(
-            model=self.model,
-            contents=self._gemini_history,
-            config=types.GenerateContentConfig(
-                system_instruction=self.instructions,
-                tool_config=types.ToolConfig(
-                    function_calling_config=types.FunctionCallingConfig(
-                        mode=types.FunctionCallingConfigMode.NONE
-                    )
-                ),
-                thinking_config=thinking_cfg,
-            ),
-        )
-        if response.candidates and response.candidates[0].content is not None:
-            self._gemini_history.append(response.candidates[0].content)
-        return (response.text or "").strip()
 
     async def _handle_openai(self, event: AgentEvent) -> str:
         from openai import AsyncOpenAI
@@ -286,13 +327,15 @@ class AgentLoop:
                         "A call halted the arm: stop. Say in one sentence what happened.",
                     )
                     return "Stopped: a call halted. Inspect the arm before continuing."
-                if any(result.is_error for result in turn.results):
-                    return await self._close_turn_openai(
+                failed = next((r for r in turn.results if r.is_error), None)
+                if failed is not None:
+                    msg = await self._close_turn_openai(
                         client,
                         adapter,
                         turn.messages,
                         "The action failed. Do not retry or call any tools. Briefly report the failure.",
                     )
+                    return await self._with_fallback(failed.call.name, msg)
                 revisions = await self._refresh_revisions(
                     revisions, turn.observed_revisions, turn.results
                 )
@@ -349,6 +392,13 @@ class AgentLoop:
             self.on_reply(reply)
 
 
+def _format_tool_result(result: RobotToolResult) -> str:
+    data = result.data if isinstance(result.data, dict) else {"error": result.text}
+    if result.is_error and "error" not in data:
+        data = {**data, "error": result.text}
+    return format_skill_reply(result.call.name, data)
+
+
 def _gemini_event_content(event: AgentEvent, state_text: str) -> genai_types.Content:
     from google.genai import types
 
@@ -367,19 +417,23 @@ def _gemini_event_content(event: AgentEvent, state_text: str) -> genai_types.Con
 
 
 def _gemini_thinking_config(
-    model: str, level: ThinkingChoice
+    model: str, level: str
 ) -> genai_types.ThinkingConfig | None:
     from google.genai import types
 
     if not model.startswith("gemini-4"):
         return None
+    # Gemini 4 supports LOW, MEDIUM, HIGH, XHIGH (MINIMAL raises HTTP 400).
     level_map = {
-        "minimal": types.ThinkingLevel.MINIMAL,
+        "minimal": types.ThinkingLevel.LOW,
         "low": types.ThinkingLevel.LOW,
         "medium": types.ThinkingLevel.MEDIUM,
         "high": types.ThinkingLevel.HIGH,
+        "xhigh": types.ThinkingLevel.XHIGH,
     }
-    return types.ThinkingConfig(thinking_level=level_map[level])
+    return types.ThinkingConfig(
+        thinking_level=level_map.get(level, types.ThinkingLevel.LOW)
+    )
 
 
 def _openai_event_message(event: AgentEvent) -> dict[str, object]:

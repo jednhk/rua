@@ -13,21 +13,23 @@ import contextlib
 import json
 import math
 import os
+import re
 import signal
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
 from hebbian_rua import RobotTools, StationClient
-from hebbian_rua.client.contract.station_api import ArmMode
+from hebbian_rua.client.contract.station_api import ArmMode, PhoneInvite
 from hebbian_rua.client.environment import load_environment
 from hebbian_rua.client.station_client import Lease
 from point_and_pick import grasp_pose
@@ -62,6 +64,11 @@ from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
 from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill
 from point_and_pick.skills.router import DEFAULT_ROBOT_TOOLS, SkillRouter
+from point_and_pick.skills.sequence import (
+    PickAndDrop,
+    execute_direct_intent,
+    parse_direct_intent,
+)
 from point_and_pick.skills.survey import (
     ContextRead,
     FindItem,
@@ -80,12 +87,17 @@ DEFAULT_WRIST_DEVICE = (
     "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0"
 )
 DEFAULT_STATION_URL = "http://127.0.0.1:8792"
+DEFAULT_MEDIA_URL = "http://127.0.0.1:8781"
+DEFAULT_PHONE_LABEL = "scene"
 REAL_GRIPPER_RANGE_RAD = 1.905
 SIM_GRIPPER_RANGE_RAD = 1.5
 LOCATED_OVERLAY_S = 15.0
 MAX_LOG_ENTRIES = 400
-FRAME_POLL_S = 0.02
+WRIST_POLL_FRESH_S = 0.022
+WRIST_POLL_WAIT_S = 0.012
+AUX_CAMERA_POLL_S = 0.12
 TELEMETRY_POLL_S = 0.35
+CAMERA_DISCOVERY_EVERY = 4
 
 ModeKind = Literal["sim", "real"]
 LogKind = Literal[
@@ -179,6 +191,11 @@ class CameraMetrics:
     width: int = 0
     height: int = 0
     error: str | None = None
+    transport: str = "unknown"
+    direct_usb: bool = False
+    seq: int = 0
+    last_captured_ns: int | None = None
+    last_annotated: bool = False
     timestamps: deque[tuple[float, float]] = field(
         default_factory=lambda: deque(maxlen=40)
     )
@@ -190,7 +207,148 @@ class CameraMetrics:
             "width": self.width,
             "height": self.height,
             "error": self.error,
+            "transport": self.transport,
+            "direct_usb": self.direct_usb,
+            "seq": self.seq,
         }
+
+
+def livekit_configured(env: Mapping[str, str] | None = None) -> bool:
+    """True when LiveKit credentials exist in the environment or CLI config."""
+    environ = os.environ if env is None else env
+    has_env = all(
+        environ.get(k, "").strip()
+        for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")
+    )
+    if has_env:
+        return True
+    return (Path.home() / ".livekit" / "cli-config.yaml").is_file()
+
+
+def normalize_phone_label(raw: str) -> str:
+    """Normalize a phone camera label so 'scene' and 'phone_scene' both map to 'scene'."""
+    cleaned = re.sub(r"[\s-]+", "_", raw.strip().lower())
+    cleaned = re.sub(r"[^a-z0-9_]", "", cleaned)
+    if cleaned.startswith("phone_") and len(cleaned) > len("phone_"):
+        cleaned = cleaned[len("phone_") :]
+    return cleaned or DEFAULT_PHONE_LABEL
+
+
+def parse_phone_invite(invite: PhoneInvite, *, label: str) -> dict[str, object]:
+    """Extract QR code, invite link, and manual connection fields from PhoneInvite."""
+    split = urlsplit(invite.url)
+    fragment_params = parse_qs(split.fragment)
+    page_url = urlunsplit((split.scheme, split.netloc, split.path, split.query, ""))
+    server_vals = fragment_params.get("url")
+    token_vals = fragment_params.get("token")
+    return {
+        "label": label,
+        "camera_name": invite.camera_name,
+        "url": invite.url,
+        "qr_code_image": invite.qr_code_image,
+        "camera_page_url": page_url,
+        "server_url": server_vals[0] if server_vals else None,
+        "publishing_token": token_vals[0] if token_vals else None,
+        "created_unix_s": round(time.time()),
+    }
+
+
+async def _http_get_json(url: str, *, timeout: float = 0.35) -> object | None:
+    """Minimal non-blocking loopback HTTP GET returning parsed JSON or None."""
+    split = urlsplit(url)
+    if split.scheme != "http" or not split.hostname:
+        return None
+    port = split.port or 80
+    path = split.path or "/"
+    if split.query:
+        path = f"{path}?{split.query}"
+    try:
+        async with asyncio.timeout(timeout):
+            reader, writer = await asyncio.open_connection(split.hostname, port)
+            try:
+                req = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {split.hostname}:{port}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                writer.write(req)
+                await writer.drain()
+                raw = await reader.read(65_536)
+            finally:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
+    except Exception:
+        return None
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    if not sep or not head.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")):
+        return None
+    with contextlib.suppress(Exception):
+        return json.loads(body.decode("utf-8"))
+    return None
+
+
+async def resolve_media_endpoint(
+    station_url: str, *, env: Mapping[str, str] | None = None
+) -> tuple[str | None, set[str]]:
+    """Select direct `hebbian-rua-media` URL when reachable and list local USB cameras.
+
+    Talking straight to `hebbian-rua-media` (`127.0.0.1:8781`) bypasses the
+    station's 4-slot `CameraProxy` hop while `Snapshots` serves `local:<name>`
+    directly from V4L2 USB capture memory (never the LiveKit room echo).
+    """
+    environ = os.environ if env is None else env
+    explicit = environ.get("HEBBIAN_MEDIA_SERVER", "").strip()
+    candidates: list[tuple[str, str | None]] = []
+    if explicit:
+        candidates.append((explicit.rstrip("/"), explicit.rstrip("/")))
+    else:
+        split = urlsplit(station_url)
+        if split.hostname in ("127.0.0.1", "localhost") and (split.port or 80) == 8792:
+            candidates.append((DEFAULT_MEDIA_URL, DEFAULT_MEDIA_URL))
+    candidates.append((station_url.rstrip("/"), None))
+
+    for probe_base, media_override in candidates:
+        listing = await _http_get_json(f"{probe_base}/media/local-cameras")
+        if isinstance(listing, list):
+            usb_names = {
+                str(item["name"])
+                for item in listing
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            }
+            return media_override, usb_names
+    return (explicit.rstrip("/") or None), set()
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Extract (width, height) from JPEG SOF marker without decoding pixel data."""
+    n = len(data)
+    if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    idx = 2
+    while idx + 8 < n:
+        if data[idx] != 0xFF:
+            idx += 1
+            continue
+        while idx < n and data[idx] == 0xFF:
+            idx += 1
+        if idx >= n:
+            return None
+        marker = data[idx]
+        idx += 1
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            continue
+        if idx + 2 > n:
+            return None
+        seg_len = (data[idx] << 8) | data[idx + 1]
+        if seg_len < 2 or idx + seg_len > n:
+            return None
+        if marker in (0xC0, 0xC1, 0xC2) and seg_len >= 7:
+            height = (data[idx + 3] << 8) | data[idx + 4]
+            width = (data[idx + 5] << 8) | data[idx + 6]
+            return (width, height)
+        idx += seg_len
+    return None
 
 
 def detect_mode_from_cameras(camera_names: list[str]) -> ModeKind:
@@ -315,6 +473,7 @@ class ManagedStation:
         self._emit = emit
         self.process: asyncio.subprocess.Process | None = None
         self.mode: ModeKind | None = None
+        self.phone_enabled: bool = False
         self._drain_task: asyncio.Task[None] | None = None
 
     @property
@@ -326,10 +485,11 @@ class ManagedStation:
         mode: ModeKind,
         *,
         headless: bool = False,
-        phone: bool = False,
+        phone: bool = True,
     ) -> None:
         await self.stop()
         env = os.environ.copy()
+        self.phone_enabled = False
         if mode == "sim":
             cmd = [str(APP_DIR / "sim" / "start_sim.sh")]
             if headless:
@@ -338,8 +498,14 @@ class ManagedStation:
                 env.pop("SIM_HEADLESS", None)
         else:
             cmd = [str(APP_DIR / "sop" / "start_station.sh")]
-            if phone:
+            if phone and livekit_configured(env):
                 cmd.append("--phone")
+                self.phone_enabled = True
+            elif phone:
+                self._emit(
+                    "system",
+                    "LiveKit credentials not found in .env or ~/.livekit; starting real station in USB-only mode.",
+                )
         self._emit("system", f"Launching {mode} station: {' '.join(cmd)}")
         self.mode = mode
         self.process = await asyncio.create_subprocess_exec(
@@ -411,7 +577,12 @@ class GuiController:
         self.shared = SharedContext()
 
         self.station: StationClient | None = None
+        self.media_url: str | None = None
+        self.local_usb_cameras: set[str] = set()
+        self.phone_invite_info: dict[str, object] | None = None
         self._lease_cm: AbstractAsyncContextManager[Lease] | None = None
+        self._lease: Lease | None = None
+        self.lease_held: bool = False
         self.arm: str | None = None
         self.profile: ModeProfile | None = None
         self.ctx: ArmContext | None = None
@@ -472,12 +643,29 @@ class GuiController:
 
     def snapshot(self) -> dict[str, object]:
         profile = self.profile
+        invite_payload: dict[str, object] | None = None
+        if self.phone_invite_info is not None:
+            cam_name = str(self.phone_invite_info.get("camera_name", ""))
+            invite_payload = {
+                **self.phone_invite_info,
+                "streaming": cam_name in self._jpegs,
+            }
         return {
             "phase": self.phase,
             "station_url": self.station_url,
+            "media_url": self.media_url or self.station_url,
+            "media_direct": (
+                self.media_url is not None and self.media_url != self.station_url
+            ),
+            "local_usb_cameras": sorted(self.local_usb_cameras),
+            "livekit_configured": livekit_configured(),
             "managed_mode": self.managed.mode if self.managed.running else None,
+            "managed_phone": (
+                self.managed.phone_enabled if self.managed.running else None
+            ),
             "mode": None if profile is None else profile.mode,
             "arm": self.arm,
+            "lease_held": self.lease_held,
             "halted": self.halted,
             "halt_reason": self.halt_reason,
             "busy": self._job is not None and not self._job.done(),
@@ -488,12 +676,14 @@ class GuiController:
             "vision_model": self.vision_model or DEFAULT_MODELS[self.provider],
             "gemini_key_set": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
             "hardware": probe_real_hardware().to_dict(),
+            "phone_invite": invite_payload,
             "profile": None
             if profile is None
             else {
                 "mode": profile.mode,
                 "config_file": str(profile.config_path.name),
                 "wrist_camera": profile.wrist_camera,
+                "wrist_direct_usb": profile.wrist_camera in self.local_usb_cameras,
                 "scene_camera": profile.scene_camera,
                 "extra_cameras": list(profile.extra_cameras),
                 "scene_calibrated": profile.scene_calibrated,
@@ -529,6 +719,14 @@ class GuiController:
         self._viewer_seen_at[camera] = time.monotonic()
         return self._jpegs.get(camera)
 
+    def latest_jpeg_with_seq(self, camera: str) -> tuple[bytes, int] | None:
+        self._viewer_seen_at[camera] = time.monotonic()
+        jpeg = self._jpegs.get(camera)
+        if jpeg is None:
+            return None
+        metrics = self.cameras.get(camera)
+        return jpeg, (0 if metrics is None else metrics.seq)
+
     def _has_viewer(self, camera: str) -> bool:
         if self._stream_viewers.get(camera, 0) > 0:
             return True
@@ -557,7 +755,7 @@ class GuiController:
         mode: ModeKind,
         *,
         headless: bool = False,
-        phone: bool = False,
+        phone: bool = True,
     ) -> None:
         async with self._connect_lock:
             await self._disconnect_unlocked(stop_managed=True)
@@ -574,6 +772,37 @@ class GuiController:
                 self.phase = "disconnected"
                 self._emit_state()
                 raise
+
+    async def create_phone_invite(
+        self,
+        label: str = DEFAULT_PHONE_LABEL,
+        *,
+        quiet_on_local_only: bool = False,
+    ) -> dict[str, object]:
+        """Generate a 1-hour LiveKit phone camera invite (`phone_<label>`) over loopback."""
+        clean_label = normalize_phone_label(label)
+        try:
+            if self.station is not None:
+                invite = await self.station.phone_invite(clean_label)
+            else:
+                async with StationClient(self.station_url) as client:
+                    invite = await client.phone_invite(clean_label)
+        except Exception as error:
+            msg = str(error)
+            local_only = "Local cameras only" in msg
+            if not (quiet_on_local_only and local_only):
+                self.log("error", f"Phone invite failed: {msg}")
+            return {"ok": False, "error": msg, "local_only": local_only}
+
+        info = parse_phone_invite(invite, label=clean_label)
+        self.phone_invite_info = info
+        self.log(
+            "system",
+            f"LiveKit phone invite ready for {invite.camera_name!r} (valid 1 hour). "
+            "Scan the QR code or open the invite URL on your phone.",
+        )
+        self._emit_state()
+        return {"ok": True, "invite": info}
 
     async def connect(
         self, station_url: str | None = None, *, quiet_on_error: bool = False
@@ -609,9 +838,12 @@ class GuiController:
         self.phase = "connecting"
         self._emit_state()
         try:
-            station = StationClient(self.station_url)
+            media_override, local_usb = await resolve_media_endpoint(self.station_url)
+            station = StationClient(self.station_url, media_server=media_override)
             await station.__aenter__()
             self.station = station
+            self.media_url = media_override
+            self.local_usb_cameras = local_usb
             cam_names = await station.camera_names()
             profile = resolve_profile(cam_names)
             calibration = profile.config.wrist_camera_calibration()
@@ -620,24 +852,22 @@ class GuiController:
                 open_angle_rad=profile.gripper_range_rad,
             )
             arm = await station.resolve_arm_name(None)
-            lease_cm = station.holding_lease(
-                f"point and pick: gui ({profile.mode})",
-                required_cameras=[profile.wrist_camera],
-            )
-            lease = await lease_cm.__aenter__()
-            self._lease_cm = lease_cm
+            lease = await self._open_lease_or_camera_only(station, profile)
             self.arm = arm
             self.profile = profile
-            self.halted = False
-            self.halt_reason = None
 
-            if profile.mode == "sim":
+            if profile.mode == "sim" and lease is not None:
                 await power_on(station, arm)
 
             finder = LoggingFinder(self.provider, self.vision_model, self.log)
             self.shared = SharedContext.load(context_file_for(profile.mode))
             ctx = ArmContext(
-                station, lease, arm, profile.wrist_camera, calibration, finder
+                station,
+                lease if lease is not None else cast(Lease, None),
+                arm,
+                profile.wrist_camera,
+                calibration,
+                finder,
             )
             ctx.shared = self.shared
             ctx.phone_search_locked = profile.phone_search_locked
@@ -647,22 +877,18 @@ class GuiController:
 
             self._attach_scene_source(ctx, profile)
             self.ctx = ctx
-            await self._build_agents(station, lease, arm, ctx, profile)
+            await self._rebuild_agents_for_context(station, lease, arm, ctx, profile)
             self._start_background_loops(station, ctx, profile)
 
             self.phase = "connected"
-            box_model = self.vision_model or DEFAULT_MODELS[self.provider]
-            self.log(
-                "system",
-                f"Connected to {profile.mode.upper()} arm {arm!r} "
-                f"(config={profile.config_path.name}, agent={self.agent_model} [{self.thinking_level}], "
-                f"boxes={box_model}, wrist={profile.wrist_camera}, "
-                f"scene={profile.scene_camera or 'none'}).",
-            )
-            if not os.environ.get("GEMINI_API_KEY", "").strip():
-                self.log(
-                    "system",
-                    "Note: GEMINI_API_KEY is not set yet. Paste it in Settings or add it to .env before sending a prompt.",
+            self._log_connected_summary(profile, arm)
+            if (
+                profile.mode == "real"
+                and profile.scene_camera is None
+                and livekit_configured()
+            ):
+                await self.create_phone_invite(
+                    DEFAULT_PHONE_LABEL, quiet_on_local_only=True
                 )
             self._emit_state()
         except Exception as error:
@@ -670,6 +896,91 @@ class GuiController:
                 self.log("error", f"Connection failed: {error}")
             await self._disconnect_unlocked(stop_managed=False)
             raise
+
+    async def _open_lease_or_camera_only(
+        self, station: StationClient, profile: ModeProfile
+    ) -> Lease | None:
+        try:
+            lease_cm = station.holding_lease(
+                f"point and pick: gui ({profile.mode})",
+                required_cameras=[profile.wrist_camera],
+            )
+            lease = await lease_cm.__aenter__()
+        except Exception as lease_err:
+            if "motor controller is unavailable" not in str(lease_err).lower():
+                raise
+            self._lease_cm = None
+            self._lease = None
+            self.lease_held = False
+            self.halted = True
+            self.halt_reason = (
+                "Motor controller unavailable (check station preflight log; "
+                "USB wrist & LiveKit phone cameras remain active)."
+            )
+            self.log(
+                "error",
+                f"Arm lease unavailable ({lease_err}). Live USB wrist & phone cameras remain active.",
+            )
+            return None
+        self._lease_cm = lease_cm
+        self._lease = lease
+        self.lease_held = True
+        self.halted = False
+        self.halt_reason = None
+        return lease
+
+    def _log_connected_summary(self, profile: ModeProfile, arm: str) -> None:
+        box_model = self.vision_model or DEFAULT_MODELS[self.provider]
+        usb_note = (
+            f"direct-USB via {self.media_url or self.station_url}"
+            if profile.wrist_camera in self.local_usb_cameras
+            else "socket/snapshot"
+        )
+        self.log(
+            "system",
+            f"Connected to {profile.mode.upper()} arm {arm!r} "
+            f"(config={profile.config_path.name}, agent={self.agent_model} [{self.thinking_level}], "
+            f"boxes={box_model}, wrist={profile.wrist_camera} [{usb_note}], "
+            f"scene={profile.scene_camera or 'waiting for phone_scene'}).",
+        )
+        if not os.environ.get("GEMINI_API_KEY", "").strip():
+            self.log(
+                "system",
+                "Note: GEMINI_API_KEY is not set yet. Paste it in Settings or add it to .env before sending a prompt.",
+            )
+
+    async def _rebuild_agents_for_context(
+        self,
+        station: StationClient,
+        lease: Lease | None,
+        arm: str,
+        ctx: ArmContext,
+        profile: ModeProfile,
+    ) -> None:
+        if lease is not None:
+            await self._build_agents(station, lease, arm, ctx, profile)
+            return
+        self.wrist_router = None
+        self.wrist_agent = None
+        if ctx.scene is not None:
+            self.scene_router = SkillRouter(
+                [
+                    SceneObserve(ctx, self.shared),
+                    RequestLook(self._handle_scene_look_request),
+                    ContextRead(self.shared),
+                ],
+                log=lambda msg: self.log("scene", msg),
+            )
+            self.scene_agent = AgentLoop(
+                self.scene_router,
+                model=self.agent_model,
+                thinking_level=self.thinking_level,
+                instructions=SCENE_AGENT_INSTRUCTIONS,
+                log=lambda msg: self.log("scene", msg),
+            )
+        else:
+            self.scene_router = None
+            self.scene_agent = None
 
     def _attach_scene_source(self, ctx: ArmContext, profile: ModeProfile) -> None:
         if profile.scene_camera is None:
@@ -702,6 +1013,7 @@ class GuiController:
             TrackNPickSide(ctx),
             TrackNDropTop(ctx),
             TrackNDropSide(ctx),
+            PickAndDrop(ctx),
             ContextRead(self.shared),
         ]
         if ctx.scene is not None and not ctx.phone_search_locked:
@@ -765,6 +1077,18 @@ class GuiController:
             self._run_wrist_event(event, start_observe=True),
         )
 
+    def _camera_metrics_for(self, name: str, mode: ModeKind) -> CameraMetrics:
+        is_usb = name in self.local_usb_cameras
+        if is_usb:
+            transport = "usb-direct"
+        elif name.startswith("phone_"):
+            transport = "livekit"
+        elif mode == "sim":
+            transport = "sim-socket"
+        else:
+            transport = "snapshot"
+        return CameraMetrics(transport=transport, direct_usb=is_usb)
+
     def _start_background_loops(
         self, station: StationClient, ctx: ArmContext, profile: ModeProfile
     ) -> None:
@@ -776,71 +1100,125 @@ class GuiController:
             all_cams.append(profile.scene_camera)
         all_cams.extend(profile.extra_cameras)
         for cam in all_cams:
-            self.cameras[cam] = CameraMetrics()
+            self.cameras[cam] = self._camera_metrics_for(cam, profile.mode)
             self._frame_events.setdefault(cam, asyncio.Event())
-        # WHY: Station CameraProxy enforces MAX_IN_FLIGHT = 4 with non-waiting
-        # try_acquire(). Running one sequential camera loop (which also feeds
-        # WristTracker directly) uses at most 1 slot, leaving 3 slots free for
-        # agent observations and skill posed-frame captures.
         self._bg_tasks.append(
-            asyncio.create_task(self._cameras_loop(station, ctx, profile))
+            asyncio.create_task(self._wrist_camera_loop(station, ctx))
         )
+        self._bg_tasks.append(asyncio.create_task(self._aux_cameras_loop(station, ctx)))
         self._bg_tasks.append(asyncio.create_task(self._telemetry_loop(station)))
 
-    async def _cameras_loop(
-        self,
-        station: StationClient,
-        ctx: ArmContext,
-        profile: ModeProfile,
-    ) -> None:
-        scene_size = _scene_calibration_size(ctx)
-        tick = 0
+    async def _wrist_camera_loop(self, station: StationClient, ctx: ArmContext) -> None:
+        """Dedicated low-latency loop for the local USB wrist camera."""
         while True:
-            await self._poll_one_camera(
-                station, ctx, profile, profile.wrist_camera, scene_size
-            )
-            if profile.scene_camera is not None and tick % 4 == 0:
-                await self._poll_one_camera(
-                    station, ctx, profile, profile.scene_camera, scene_size
-                )
-            for extra in profile.extra_cameras:
-                if self._has_viewer(extra) and tick % 4 == 0:
-                    await self._poll_one_camera(
-                        station, ctx, profile, extra, scene_size
-                    )
-            tick += 1
-            await asyncio.sleep(0.045)
+            profile = self.profile
+            if profile is None:
+                await asyncio.sleep(WRIST_POLL_FRESH_S)
+                continue
+            fresh = await self._poll_wrist_camera(station, ctx, profile.wrist_camera)
+            await asyncio.sleep(WRIST_POLL_FRESH_S if fresh else WRIST_POLL_WAIT_S)
 
-    async def _poll_one_camera(
-        self,
-        station: StationClient,
-        ctx: ArmContext,
-        profile: ModeProfile,
-        camera: str,
-        scene_size: tuple[int, int] | None,
-    ) -> None:
-        metrics = self.cameras[camera]
-        event = self._frame_events[camera]
-        is_wrist = camera == profile.wrist_camera
-        is_scene = camera == profile.scene_camera
+    async def _aux_cameras_loop(self, station: StationClient, ctx: ArmContext) -> None:
+        """Independent loop for LiveKit phone scene and extra cameras."""
+        while True:
+            profile = self.profile
+            if profile is not None:
+                scene_size = _scene_calibration_size(ctx)
+                if profile.scene_camera is not None:
+                    await self._poll_aux_camera(
+                        station,
+                        profile.scene_camera,
+                        is_scene=True,
+                        scene_size=scene_size,
+                    )
+                for extra in profile.extra_cameras:
+                    if self._has_viewer(extra):
+                        await self._poll_aux_camera(
+                            station, extra, is_scene=False, scene_size=None
+                        )
+            await asyncio.sleep(AUX_CAMERA_POLL_S)
+
+    async def _poll_wrist_camera(
+        self, station: StationClient, ctx: ArmContext, camera: str
+    ) -> bool:
+        metrics = self.cameras.get(camera)
+        if metrics is None:
+            return False
+        event = self._frame_events.setdefault(camera, asyncio.Event())
         try:
             snapshot = await station.camera_jpeg(camera)
             now = time.time()
+            tracker_active = ctx.tracker is not None and ctx.tracker.active
+            located_active = (
+                ctx.last_located is not None
+                and (now - ctx.last_located[0]) < LOCATED_OVERLAY_S
+            )
+            needs_overlay = tracker_active or located_active
+            same_capture = (
+                snapshot.captured_at_unix_ns is not None
+                and snapshot.captured_at_unix_ns == metrics.last_captured_ns
+            )
+            if same_capture and needs_overlay == metrics.last_annotated:
+                return False
+
             _update_camera_timing(metrics, snapshot.captured_at_unix_ns, now)
-            image = decode_jpeg(snapshot.jpeg)
-            if is_wrist:
-                lens = ctx.calibration.intrinsics
-                image = fit_to_size(image, lens.image_width, lens.image_height)
-                if ctx.tracker is not None:
+            metrics.last_captured_ns = snapshot.captured_at_unix_ns
+            lens = ctx.calibration.intrinsics
+            dims = _jpeg_dimensions(snapshot.jpeg)
+            if not needs_overlay and dims == (lens.image_width, lens.image_height):
+                jpeg = snapshot.jpeg
+                metrics.width, metrics.height = dims
+            else:
+                image = fit_to_size(
+                    decode_jpeg(snapshot.jpeg), lens.image_width, lens.image_height
+                )
+                if tracker_active and ctx.tracker is not None:
                     captured = (
                         snapshot.captured_at_unix_ns / 1e9
                         if snapshot.captured_at_unix_ns is not None
                         else now
                     )
                     await ctx.tracker.feed(image, captured)
-                shown = _annotate_wrist(image, ctx, now)
+                shown = _annotate_wrist(image, ctx, now) if needs_overlay else image
                 jpeg = encode_jpeg(shown)
-            elif is_scene and scene_size is not None:
+                metrics.height, metrics.width = shown.shape[:2]
+
+            metrics.last_annotated = needs_overlay
+            metrics.error = None
+            metrics.seq += 1
+            self._jpegs[camera] = jpeg
+            event.set()
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._record_camera_error(camera, metrics, error)
+            return False
+
+    async def _poll_aux_camera(
+        self,
+        station: StationClient,
+        camera: str,
+        *,
+        is_scene: bool,
+        scene_size: tuple[int, int] | None,
+    ) -> None:
+        metrics = self.cameras.get(camera)
+        if metrics is None:
+            return
+        event = self._frame_events.setdefault(camera, asyncio.Event())
+        try:
+            snapshot = await station.camera_jpeg(camera)
+            if (
+                snapshot.captured_at_unix_ns is not None
+                and snapshot.captured_at_unix_ns == metrics.last_captured_ns
+            ):
+                return
+            now = time.time()
+            _update_camera_timing(metrics, snapshot.captured_at_unix_ns, now)
+            metrics.last_captured_ns = snapshot.captured_at_unix_ns
+            image = decode_jpeg(snapshot.jpeg)
+            if is_scene and scene_size is not None:
                 image = fit_to_size(image, *scene_size)
                 self._scene_latest_bgr = image
                 jpeg = encode_jpeg(image)
@@ -850,20 +1228,99 @@ class GuiController:
                 jpeg = snapshot.jpeg
             metrics.height, metrics.width = image.shape[:2]
             metrics.error = None
+            metrics.seq += 1
             self._jpegs[camera] = jpeg
             event.set()
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if "Camera forwarding is busy" in str(error):
-                return
-            if metrics.error != str(error):
-                metrics.error = str(error)
-                self.log("error", f"Camera {camera}: {error}")
+            self._record_camera_error(camera, metrics, error)
+
+    def _record_camera_error(
+        self, camera: str, metrics: CameraMetrics, error: Exception
+    ) -> None:
+        msg = str(error)
+        if "Camera forwarding is busy" in msg:
+            return
+        if metrics.error != msg:
+            metrics.error = msg
+            self.log("error", f"Camera {camera}: {msg}")
+
+    async def _discover_cameras(self, station: StationClient) -> None:
+        """Hot-attach a phone scene camera when it joins LiveKit and refresh USB status."""
+        profile = self.profile
+        if profile is None or profile.mode != "real":
+            return
+        try:
+            cam_names = await station.camera_names()
+        except Exception:
+            return
+
+        if profile.wrist_camera not in self.local_usb_cameras:
+            _, usb_names = await resolve_media_endpoint(self.station_url)
+            if usb_names:
+                self.local_usb_cameras = usb_names
+                wrist_metrics = self.cameras.get(profile.wrist_camera)
+                if wrist_metrics is not None and profile.wrist_camera in usb_names:
+                    wrist_metrics.direct_usb = True
+                    wrist_metrics.transport = "usb-direct"
+
+        candidate = self._pick_live_scene_camera(cam_names, profile)
+        if candidate is not None and profile.scene_camera != candidate:
+            await self._attach_live_scene_camera(station, candidate)
+
+    def _pick_live_scene_camera(
+        self, cam_names: list[str], profile: ModeProfile
+    ) -> str | None:
+        if self.phone_invite_info is not None:
+            invited = str(self.phone_invite_info.get("camera_name", ""))
+            if invited and invited in cam_names:
+                return invited
+        preferred = profile.config.scene_camera or "phone_scene"
+        if preferred in cam_names:
+            return preferred
+        for name in cam_names:
+            if name.startswith("phone_"):
+                return name
+        return None
+
+    async def _attach_live_scene_camera(
+        self, station: StationClient, scene_cam: str
+    ) -> None:
+        profile = self.profile
+        ctx = self.ctx
+        if profile is None or ctx is None:
+            return
+        scene_cal = profile.config.scene_camera_calibration(scene_cam) is not None
+        updated = replace(
+            profile,
+            scene_camera=scene_cam,
+            scene_calibrated=scene_cal,
+            phone_search_locked=profile.config.phone_search_locked,
+        )
+        self.profile = updated
+        self.cameras.setdefault(
+            scene_cam, self._camera_metrics_for(scene_cam, updated.mode)
+        )
+        self._frame_events.setdefault(scene_cam, asyncio.Event())
+        self._attach_scene_source(ctx, updated)
+        if self.arm is not None:
+            await self._rebuild_agents_for_context(
+                station, self._lease, self.arm, ctx, updated
+            )
+        cal_note = "calibrated" if scene_cal else "live preview (uncalibrated)"
+        self.log(
+            "system",
+            f"Phone scene camera {scene_cam!r} joined LiveKit room ({cal_note}).",
+        )
 
     async def _telemetry_loop(self, station: StationClient) -> None:
+        tick = 0
         while True:
             try:
+                if tick % CAMERA_DISCOVERY_EVERY == 0:
+                    await self._discover_cameras(station)
+                tick += 1
                 if self.arm is not None:
                     state = await station.arm(self.arm).state()
                     tool_mm = (
@@ -912,7 +1369,7 @@ class GuiController:
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
         self._bg_tasks.clear()
 
-        if self.station is not None and self.arm is not None:
+        if self.station is not None and self.arm is not None and self.lease_held:
             with contextlib.suppress(Exception):
                 await self.station.arm(self.arm).stop()
 
@@ -920,12 +1377,16 @@ class GuiController:
             with contextlib.suppress(Exception):
                 await self._lease_cm.__aexit__(None, None, None)
             self._lease_cm = None
+        self._lease = None
+        self.lease_held = False
 
         if self.station is not None:
             with contextlib.suppress(Exception):
                 await self.station.__aexit__(None, None, None)
             self.station = None
 
+        self.media_url = None
+        self.local_usb_cameras = set()
         self.arm = None
         self.profile = None
         self.ctx = None
@@ -940,6 +1401,7 @@ class GuiController:
         self.shared = SharedContext()
 
         if stop_managed:
+            self.phone_invite_info = None
             await self.managed.stop()
 
         self.phase = "disconnected"
@@ -994,6 +1456,11 @@ class GuiController:
                 self._run_scene_request(cleaned),
             )
             return {"ok": True}
+        if not self.lease_held or self.wrist_agent is None:
+            return {
+                "ok": False,
+                "error": "Motor controller lease is unavailable (check station preflight log). Live cameras still work.",
+            }
         if self.halted:
             return {
                 "ok": False,
@@ -1060,8 +1527,8 @@ class GuiController:
         return {"ok": True}
 
     def _apply_thinking_level(self, payload: dict[str, object]) -> dict[str, object]:
-        raw = str(payload.get("thinking_level", "medium")).lower()
-        if raw not in ("minimal", "low", "medium", "high"):
+        raw = str(payload.get("thinking_level", "low")).lower()
+        if raw not in ("minimal", "low", "medium", "high", "xhigh"):
             return {"ok": False, "error": f"Invalid thinking_level: {raw!r}"}
         level = cast_thinking(raw)
         self.thinking_level = level
@@ -1105,8 +1572,28 @@ class GuiController:
     async def _run_arm_action(
         self, action: str, payload: dict[str, object]
     ) -> dict[str, object]:
+        if action == "phone_invite":
+            label = str(payload.get("label") or DEFAULT_PHONE_LABEL)
+            return await self.create_phone_invite(label)
         if self.station is None or self.arm is None or self.ctx is None:
             return {"ok": False, "error": "Not connected to a station."}
+        if action == "acquire_lease":
+            return await self._try_acquire_lease()
+        if action == "scene_observe":
+            if self.scene_agent is None:
+                return {"ok": False, "error": "No calibrated scene camera active."}
+            if self._job is not None and not self._job.done():
+                return {"ok": False, "error": "Another task is already running."}
+            self._start_job(
+                "Scene observe",
+                self._run_scene_request("List what you see now with scene_observe."),
+            )
+            return {"ok": True}
+        if not self.lease_held:
+            return {
+                "ok": False,
+                "error": "Motor controller lease is unavailable (check station preflight log).",
+            }
         if action == "enable":
             result = await self.station.arm(self.arm).enable()
             self.log("motion", f"Enable torque: {result.outcome}")
@@ -1134,15 +1621,27 @@ class GuiController:
         if action == "survey":
             self._start_job("Workspace survey", self._run_direct_survey())
             return {"ok": True}
-        if action == "scene_observe":
-            if self.scene_agent is None:
-                return {"ok": False, "error": "No calibrated scene camera active."}
-            self._start_job(
-                "Scene observe",
-                self._run_scene_request("List what you see now with scene_observe."),
-            )
-            return {"ok": True}
         return {"ok": False, "error": f"Unknown action: {action!r}"}
+
+    async def _try_acquire_lease(self) -> dict[str, object]:
+        if (
+            self.station is None
+            or self.profile is None
+            or self.ctx is None
+            or self.arm is None
+        ):
+            return {"ok": False, "error": "Not connected to a station."}
+        if self.lease_held:
+            return {"ok": True}
+        lease = await self._open_lease_or_camera_only(self.station, self.profile)
+        if lease is None:
+            self._emit_state()
+            return {"ok": False, "error": self.halt_reason or "Lease unavailable."}
+        self.ctx.lease = lease
+        await self._build_agents(self.station, lease, self.arm, self.ctx, self.profile)
+        self.log("system", f"Acquired control lease on arm {self.arm!r}.")
+        self._emit_state()
+        return {"ok": True}
 
     def _start_job(self, label: str, coro: Coroutine[Any, Any, None]) -> None:
         self.busy_label = label
@@ -1183,6 +1682,24 @@ class GuiController:
         assert self.wrist_router is not None
         assert self.wrist_agent is not None
         await self._ensure_powered()
+        request_text = (
+            str(event.data.get("request", "")) if event.kind == "task" else ""
+        )
+        direct = parse_direct_intent(request_text) if request_text else None
+        if direct is not None:
+            self.log(
+                "system",
+                f"Fast-path (0 agent calls) -> {direct.kind}",
+            )
+            reply, res = await execute_direct_intent(
+                self.ctx, self.wrist_router, direct
+            )
+            self.log("agent", reply)
+            if res.halt:
+                self.halted = True
+                self.halt_reason = reply
+            self._emit_state()
+            return
         if start_observe:
             async with self.wrist_router.motion_lock():
                 moved = await go_high(self.ctx, keep_turn=True)
@@ -1242,12 +1759,12 @@ class GuiController:
 
 
 def cast_thinking(raw: str) -> ThinkingChoice:
-    if raw == "minimal":
-        return "minimal"
-    if raw == "low":
+    if raw in ("minimal", "low"):
         return "low"
     if raw == "high":
         return "high"
+    if raw == "xhigh":
+        return "xhigh"
     return "medium"
 
 

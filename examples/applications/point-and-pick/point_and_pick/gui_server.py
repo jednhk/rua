@@ -122,11 +122,29 @@ class GuiServer:
         ):
             suffix = ".mjpeg" if path.endswith(".mjpeg") else ".jpg"
             camera = unquote(path[len("/api/camera/") : -len(suffix)])
-            jpeg = self.controller.latest_jpeg(camera)
-            if jpeg is None:
+            found = self.controller.latest_jpeg_with_seq(camera)
+            if found is None:
                 await _send_json(writer, 404, {"ok": False, "error": "No frame yet"})
                 return
-            await _send_bytes(writer, 200, "image/jpeg", jpeg)
+            jpeg, seq = found
+            params = parse_qs(query)
+            after_raw = params.get("after", [""])[0]
+            if after_raw.isdigit() and seq > 0 and int(after_raw) == seq:
+                await _send_bytes(
+                    writer,
+                    204,
+                    "image/jpeg",
+                    b"",
+                    extra_headers={"X-Frame-Seq": str(seq)},
+                )
+                return
+            await _send_bytes(
+                writer,
+                200,
+                "image/jpeg",
+                jpeg,
+                extra_headers={"X-Frame-Seq": str(seq)},
+            )
             return
         await _send_json(writer, 404, {"ok": False, "error": "Not found"})
 
@@ -153,9 +171,17 @@ class GuiServer:
                 )
                 return
             headless = bool(payload.get("headless", False))
-            phone = bool(payload.get("phone", False))
+            phone = bool(payload.get("phone", True))
             self._start_launch(cast(ModeKind, mode), headless=headless, phone=phone)
             await _send_json(writer, 202, {"ok": True, "mode": mode})
+            return
+        if path == "/api/phone-invite":
+            label = str(payload.get("label") or "scene")
+            result = await self.controller.create_phone_invite(label)
+            status = (
+                200 if result.get("ok") else (409 if result.get("local_only") else 400)
+            )
+            await _send_json(writer, status, result)
             return
         if path == "/api/disconnect":
             stop_managed = bool(payload.get("stop_managed", True))
@@ -257,26 +283,37 @@ def _sse_chunk(payload: Mapping[str, object]) -> bytes:
 
 
 async def _send_bytes(
-    writer: asyncio.StreamWriter, status: int, content_type: str, data: bytes
+    writer: asyncio.StreamWriter,
+    status: int,
+    content_type: str,
+    data: bytes,
+    *,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> None:
     reason = {
         200: "OK",
         202: "Accepted",
+        204: "No Content",
         400: "Bad Request",
         404: "Not Found",
         405: "Method Not Allowed",
         409: "Conflict",
         500: "Internal Server Error",
     }.get(status, "OK")
+    extra_block = ""
+    if extra_headers:
+        extra_block = "".join(f"{k}: {v}\r\n" for k, v in extra_headers.items())
     header = (
         f"HTTP/1.1 {status} {reason}\r\n"
         f"Content-Type: {content_type}\r\n"
         f"Content-Length: {len(data)}\r\n"
+        f"{extra_block}"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n"
     )
     writer.write(header.encode("ascii"))
-    writer.write(data)
+    if data:
+        writer.write(data)
     await writer.drain()
 
 

@@ -84,7 +84,7 @@ wait_for_log() {  # file, text, seconds
 echo "Starting the simulated station (log: $WORK/station.log)..."
 # From the work directory, so the station's controller traces land there too.
 (cd "$WORK" && exec "$BINARY" serve --no-recording --local-only-no-remote-cameras \
-    --profile "$FIXTURE/profiles/single.toml" --work-directory "$WORK" \
+    --profile "$APP/sim/sim_profile.toml" --work-directory "$WORK" \
     --http-address "127.0.0.1:$PORT" --media-address "127.0.0.1:$MEDIA_PORT" \
     --simulator-connect-seconds 120) >"$WORK/station.log" 2>&1 &
 pids+=($!)

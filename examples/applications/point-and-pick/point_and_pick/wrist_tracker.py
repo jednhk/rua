@@ -63,6 +63,11 @@ class WristTracker:
         self.sample: TrackedSample | None = None
         self._sequence = 0
 
+    @property
+    def active(self) -> bool:
+        """True while actively tracking a named target box."""
+        return self.label is not None and self._tracker.tracking
+
     def start(self, image: NDArray[np.uint8], box: Box, label: str) -> None:
         """Follow `label`, boxed by the vision model at `box` in `image`."""
         try:

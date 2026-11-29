@@ -32,6 +32,7 @@ each with its own IK, limit, self-collision and table checks.
 
 import os
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import product
 from typing import Literal
@@ -111,8 +112,8 @@ TRANSIT_UP_M = 0.08
 PRE_GRASP_M = 0.08
 STEP_M = 0.02
 LIFT_M = 0.06
-PREVIEW_BATCH = 100
-"""Poses per preview request."""
+PREVIEW_BATCH = 256
+"""Poses per preview request (256 covers all 8 tilts x 2 jaw sides x 8 waypoints in one station batch)."""
 EXACT_WITHIN_M = 0.045
 """Approach points closer than this to the grip pose must be solved exactly;
 the pre-grasp point may be a little off."""
@@ -248,6 +249,41 @@ def tool_rotation(point_m: np.ndarray, tilt_deg: float, side: float) -> np.ndarr
     return np.column_stack([x, np.cross(z, x), z])
 
 
+NEIGHBOUR_CLEAR_M = 0.06
+"""The gripper body (on the fixed jaw's side) wants this much room from any
+other object; closer, the other side is tried first if it has more room."""
+BODY_BEYOND_M = 0.025
+"""Where the gripper body sits beyond the object's side, for that check."""
+
+
+def sides_by_clearance(
+    object_m: np.ndarray,
+    half_width_m: float,
+    sides: tuple[float, ...],
+    neighbours: Sequence[np.ndarray],
+) -> tuple[float, ...]:
+    """`sides` reordered so the gripper body avoids nearby objects.
+
+    The fixed jaw's side carries the gripper body. In the simulator a blue
+    block was picked with the fixed jaw on the left and the body swung into a
+    red cylinder 75 mm away (a shoulder_lift trip). The preferred side (camera
+    on top) stays first unless its body comes within NEIGHBOUR_CLEAR_M of a
+    neighbour and the other side has more room."""
+    if len(sides) < 2:
+        return sides
+
+    def clearance(side: float) -> float:
+        body = object_m + side * sideways_unit(object_m) * (
+            half_width_m + BODY_BEYOND_M
+        )
+        return min(float(np.linalg.norm((body - n)[:2])) for n in neighbours)
+
+    first, second = sides[0], sides[1]
+    if clearance(first) < NEIGHBOUR_CLEAR_M and clearance(second) > clearance(first):
+        return (second, first, *sides[2:])
+    return sides
+
+
 async def plan_grasp(
     station: StationClient,
     arm: str,
@@ -259,6 +295,8 @@ async def plan_grasp(
     *,
     object_height_m: float | None = None,
     force_centred: bool = False,
+    neighbours: Sequence[np.ndarray] = (),
+    moving_jaw_extra_m: float = 0.0,
 ) -> GraspPlan | str:
     """The best grasp plan for an object centred at `object_m` (its height is
     where the fingers close), or why there is none. `fixed_jaw`: which side of
@@ -292,8 +330,11 @@ async def plan_grasp(
     # Centre the actual open gap, not the tool point near the fixed jaw.
     lever_m = max(GAP_PER_RAD_M - behind_tips_m, GAP_PER_RAD_M / 2)
     gap_m = CLOSED_GAP_M + opening * OPEN_ANGLE_RAD * lever_m
+    # moving_jaw_extra_m shifts a centred gap towards the moving jaw: the
+    # fixed jaw stays that much nearer the centre and the moving jaw gets that
+    # much more room (a widened retry keeps the fixed jaw where it was).
     offset = (
-        gap_m / 2 - FIXED_JAW_INNER_FACE_M
+        gap_m / 2 - FIXED_JAW_INNER_FACE_M - moving_jaw_extra_m
         if strategy == "centred"
         else half_width_m + JAW_CLEARANCE_M - FIXED_JAW_INNER_FACE_M
     )
@@ -312,6 +353,8 @@ async def plan_grasp(
     if strategy == "centred":
         fixed_jaw = None
     sides = {None: preferred, "left": (1.0,), "right": (-1.0,)}[fixed_jaw]
+    if fixed_jaw is None and neighbours:
+        sides = sides_by_clearance(object_m, half_width_m, sides, neighbours)
     # Every tilt and jaw side's poses go to the station in one batch (one
     # request per combination made re-planning slow); the first combination,
     # in order of preference, whose poses all solve is the plan.

@@ -474,7 +474,7 @@ send the agent events instead of the agent polling.
 | `overview_n_turn` | tool, moves | `direction_deg` (robot frame, + = robot's right), `target`, steps | found, turn, wrist image |
 | `track_n_pick_top` | tool, moves | `target`, `grip_height_mm` (optional), `fixed_jaw` | stage reached, grip, gripper opening, held on camera, stage trace |
 | `track_n_pick_side` | tool, moves | `target`, `grip_height_mm`, `fixed_jaw` | as above |
-| `track_n_drop_top`, `track_n_drop_side` | tool, moves | `target`, `drop_height_mm` (default 40) | needs something held; finds the target, lowers, opens, lifts away |
+| `track_n_drop_top`, `track_n_drop_side` | tool, moves | `target`, `angle_deg`, `drop_height_mm` (unset: placed about 5 mm above the surface after a pick, else 40) | needs something held; finds the target, lowers, opens, lifts away |
 
 The agent chooses top (low, small things) or side (tall upright things), the
 grip height and the side for the fixed jaw (which doesn't open), or declines.

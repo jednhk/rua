@@ -29,6 +29,8 @@ from pydantic import Field, model_validator
 
 from hebbian_rua import RobotTools, StationClient
 from hebbian_rua.client.contract.station_api import (
+    PosePreviewCandidate,
+    PreviewPose,
     ProjectedPoseOutcome,
     QuaternionOrientation,
 )
@@ -64,6 +66,12 @@ RISE_HEIGHTS_M = (RISE_TO_M, 0.10, 0.09, 0.08)
 RISE_TOLERANCE_M = 0.02
 """A tool below LOW_TOOL_M first rises straight up to RISE_TO_M before a skill moves."""
 WRIST_ROLL = 4
+WRIST_FLEX = 3
+UNFOLD_BELOW_M = 0.03
+"""Below this the tool is folded at the table: un-flex the wrist before rising."""
+UNFOLD_WRIST_RAD = 0.08
+UNFOLD_MIN_GAIN_M = 0.002
+UNFOLD_SPEED_RAD_S = 0.25
 ROLL_FIRST_RAD = np.radians(30)
 """A travel move that turns wrist roll more than this rolls first, on its own."""
 CONTACT_SPEED_RAD_S = 0.5
@@ -194,6 +202,11 @@ class ArmContext:
     """The latest wrist-camera survey (`workspace.Survey`): what was seen where."""
     lying_flat: dict[str, bool] = field(default_factory=dict)
     """Per label, whether the vision model said the object lies flat."""
+    held_hang_m: float | None = None
+    """How far the held object reaches below the fingertips (tool point), set by
+    a pick: it gripped this high above the table with the object standing on
+    it. A drop releases just above the surface by this much; None (nothing
+    picked, or put down since) falls back to the drop's default height."""
     tracker: "WristTracker | None" = None
     """Follows the object in the wrist camera; `locate` uses its box instead
     of a vision-model call while it is confident (see wrist_tracker.py)."""
@@ -233,26 +246,71 @@ class ArmContext:
         state = await self.station.arm(self.arm).state()
         if state.tool is None or state.tool.position[2] >= LOW_TOOL_M:
             return None
+        if state.tool.position[2] < UNFOLD_BELOW_M:
+            unfolded = await self._unflex_wrist(list(state.measured_joints))
+            if unfolded is not None:
+                return unfolded
+            state = await self.station.arm(self.arm).state()
+            if state.tool is None:
+                return SkillResult.error("the station reports no tool pose")
         # Highest that reaches with the orientation kept: after a pick (tool
         # ~7 cm up, fingers tilted, 34 cm out) 12 cm didn't, and the next
         # request was refused; anything above LOW_TOOL_M is clear.
-        for height in RISE_HEIGHTS_M:
-            if height <= state.tool.position[2]:
-                break
-            up = [*state.tool.position[:2], height]
-            answer = await self.station.arm(self.arm).preview_pose(
-                up, QuaternionOrientation(quaternion=list(state.tool.quaternion))
+        candidates = [
+            PosePreviewCandidate(
+                id=str(uuid.uuid4()),
+                pose=PreviewPose(
+                    position=[*state.tool.position[:2], height],
+                    orientation=QuaternionOrientation(
+                        quaternion=list(state.tool.quaternion)
+                    ),
+                ),
             )
-            outcome = getattr(answer, "outcome", None)
-            if (
-                isinstance(outcome, ProjectedPoseOutcome)
-                and outcome.pose.position_error_meters <= RISE_TOLERANCE_M
-            ):
-                return await self.move(list(outcome.pose.joints))
+            for height in RISE_HEIGHTS_M
+            if height > state.tool.position[2]
+        ]
+        if candidates:
+            batch = await self.station.arm(self.arm).preview_poses(candidates)
+            for entry in batch.results:
+                if entry.answer.status != "projected":
+                    continue
+                outcome = entry.answer.projection.outcome
+                if (
+                    isinstance(outcome, ProjectedPoseOutcome)
+                    and outcome.pose.position_error_meters <= RISE_TOLERANCE_M
+                ):
+                    return await self.move(list(outcome.pose.joints))
         return SkillResult.error(
             "the tool is low and it can't rise straight up from here",
             hint="move the arm to an open pose above the table",
         )
+
+    async def _unflex_wrist(self, joints: list[float]) -> SkillResult | None:
+        """From a folded pose with the tips at the table, turn the wrist a
+        little (UNFOLD_WRIST_RAD, whichever way lifts the tips) before rising.
+
+        In the simulator's folded rest pose the gripper rests against the
+        shoulder link with the tips at the table; the straight rise then
+        stalled the elbow at its effort cap and tripped on tracking error at
+        any speed (0.25-0.5 rad/s). A 0.08 rad wrist turn first took the worst
+        error from 0.43 to 0.04 rad; 0.2 rad swung the tips into a block 3 cm
+        away. Skipped when neither direction lifts the tips UNFOLD_MIN_GAIN_M."""
+        kinematics = await self.kinematics()
+        base = float(kinematics.world_from_tool(joints)[2, 3])
+        best: tuple[float, list[float]] | None = None
+        for turn in (-UNFOLD_WRIST_RAD, UNFOLD_WRIST_RAD):
+            target = list(joints)
+            target[WRIST_FLEX] += turn
+            # Only this joint moves; others may rest a hair outside their limits.
+            inside = float(kinematics.inside_limits(target)[WRIST_FLEX])
+            if abs(inside - target[WRIST_FLEX]) > 1e-9:
+                continue
+            gain = float(kinematics.world_from_tool(target)[2, 3]) - base
+            if gain >= UNFOLD_MIN_GAIN_M and (best is None or gain > best[0]):
+                best = (gain, target)
+        if best is None:
+            return None
+        return await self.move(best[1], max_speed_rad_s=UNFOLD_SPEED_RAD_S)
 
     async def travel(
         self, joints: list[float], *, max_speed_rad_s: float = TRAVEL_SPEED_RAD_S
@@ -288,6 +346,7 @@ class ArmContext:
         it, moves that joint just inside and sends once more."""
         targets = list(joints)
         camera_refreshed = False
+        result: CommandResult | None = None
         for _ in range(len(targets) + 2):
             result = await self.lease.arm(self.arm).move_to_joints(
                 targets, max_joint_speed=min(max_speed_rad_s, TRAVEL_SPEED_RAD_S)
@@ -333,6 +392,7 @@ class ArmContext:
             if abs(inside - targets[joint]) > NUDGE_LIMIT_RAD:
                 return check_move(result)
             targets[joint] = inside
+        assert result is not None
         return check_move(result)
 
 
@@ -376,6 +436,8 @@ class Located:
     probably not on the same thing."""
     scene_point_m: np.ndarray | None = None
     """Where the scene camera alone put it on the table."""
+    lying_flat: bool | None = None
+    """Whether the vision model reported the object lies flat on the table."""
 
     @property
     def triangulation_agrees(self) -> bool:
@@ -500,6 +562,8 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
     frame = await ctx.wrist_frame()
     height, width = frame.image_bgr.shape[:2]
     tracked = None
+    description: str | None = None
+    answer = None
     if target.box is not None:
         # The box must be from the current wrist view. The model names the
         # object at its centre and tightens the box, so later steps can find
@@ -530,7 +594,7 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
                 return f"{description!r} is not in the wrist view ({answer.reason})"
             box, label = answer.found.box_px, answer.found.label
     ctx.wrist_acquired.update(
-        {label, str(description)} if target.box is None else {label}
+        {label, description} if description is not None else {label}
     )
     # The second, zoomed box only adds detail for small boxes; one already a
     # quarter of the image or more gains little for its 3-4 s.
@@ -552,11 +616,12 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
     ]
     # Lying flat or standing: the vision model says so with its box, and the
     # tracker's boxes reuse what it said for that object.
-    if tracked is None and target.box is None and answer.found is not None:
+    if tracked is None and answer is not None and answer.found is not None:
         lying = answer.found.lying_flat
         if lying is not None:
             ctx.lying_flat[label] = lying
-            ctx.lying_flat[str(description)] = lying
+            if description is not None:
+                ctx.lying_flat[description] = lying
     else:
         lying = ctx.lying_flat.get(label)
     geometry = (
@@ -564,7 +629,16 @@ async def locate(ctx: ArmContext, target: Target, rebox: bool = False) -> Locate
         if lying
         else object_geometry(ctx.calibration, frame.tool, box, frame.image_bgr)
     )
-    found = Located(label, box, box_2d, geometry[0], frame, geometry[1], geometry[2])
+    found = Located(
+        label,
+        box,
+        box_2d,
+        geometry[0],
+        frame,
+        geometry[1],
+        geometry[2],
+        lying_flat=lying,
+    )
     ctx.last_located = (time.time(), found)
     return found
 

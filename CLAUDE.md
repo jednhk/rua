@@ -166,7 +166,7 @@ measurements. Keep it current when behaviour changes.
   checks every pose) and executes with the same settings; the model changed
   `fixed_jaw` between a separate dry run and the real run. Other moving skills
   still need a fresh, single-use `plan_id` from a dry run (60 s, same target,
-  arm unmoved). Any failed action ends the request: no automatic retries.
+  arm unmoved). Any failed action ends the request: no automatic retries, with one exception (user decision): when a centred close's fingers stop short on top of the object, the pick backs out and goes in once more with the gap 2 cm wider.
   Gestures are events to the agent, which
   decides give/take itself: one model call, not two. Turn directions are
   robot-frame degrees, + = robot's right, posed in Cartesian terms so joint signs

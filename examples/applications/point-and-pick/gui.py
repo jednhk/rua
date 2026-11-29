@@ -61,8 +61,13 @@ def main(
         bool, Parameter(help="When launching sim, hide the MuJoCo 3D window.")
     ] = False,
     phone: Annotated[
-        bool, Parameter(help="When launching real station, enable LiveKit (--phone).")
-    ] = False,
+        bool,
+        Parameter(
+            name="--phone",
+            negative="--no-phone",
+            help="When launching real station, enable LiveKit room for a phone scene camera while keeping direct USB capture for the wrist camera.",
+        ),
+    ] = True,
     open_browser: Annotated[
         bool,
         Parameter(

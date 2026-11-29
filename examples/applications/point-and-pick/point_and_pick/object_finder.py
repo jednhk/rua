@@ -7,15 +7,24 @@ trained on; GPT models follow it from the instructions). The box is converted to
 pixels and sanity-checked before use.
 """
 
+from __future__ import annotations
+
+import asyncio
 import base64
 import json
+import os
 import time
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from google import genai
+    from google.genai import types as genai_types
+    from google.genai.client import AsyncClient as GeminiAsyncClient
 
 type Provider = Literal["openai", "gemini"]
 # gpt-6-luna: on a real laptop-camera frame its boxes overlapped the object by
@@ -90,7 +99,9 @@ BOX_SCHEMA = {
 NAMED_SCHEMA = {
     "type": "object",
     "properties": {
-        **BOX_SCHEMA["properties"],  # type: ignore[dict-item]
+        "found": {"type": "boolean"},
+        "label": {"type": "string"},
+        "box_2d": {"type": "array", "items": {"type": "integer"}},
         "lying_flat": {"type": "boolean"},
     },
     "required": ["found", "label", "box_2d", "lying_flat"],
@@ -166,11 +177,29 @@ class LineAnswer:
     raw: str
 
 
-def encode_jpeg(image_bgr: NDArray[np.uint8]) -> bytes:
-    ok, jpeg = cv2.imencode(".jpg", image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+def encode_jpeg(image_bgr: NDArray[np.uint8], *, quality: int = 90) -> bytes:
+    ok, jpeg = cv2.imencode(".jpg", image_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("Could not encode the image")
     return jpeg.tobytes()
+
+
+def _encode_vision_jpeg(
+    image_bgr: NDArray[np.uint8], *, max_side_px: int = 960, quality: int = 84
+) -> bytes:
+    """Downscale large frames before sending to the vision model; normalized
+    0-1000 bounding boxes map back to the original image dimensions unchanged."""
+    height, width = image_bgr.shape[:2]
+    longest = max(height, width)
+    if longest > max_side_px:
+        scale = max_side_px / longest
+        image_bgr = np.asarray(
+            cv2.resize(
+                image_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+            ),
+            dtype=np.uint8,
+        )
+    return encode_jpeg(image_bgr, quality=quality)
 
 
 SCENE_INSTRUCTIONS = """\
@@ -397,6 +426,20 @@ class ObjectFinder:
     def __init__(self, provider: Provider = "gemini", model: str | None = None) -> None:
         self.provider = provider
         self.model = model or DEFAULT_MODELS[provider]
+        self._gemini_cache: tuple[str, int, genai.Client] | None = None
+
+    def _gemini_aio(self) -> GeminiAsyncClient:
+        from google import genai as genai_mod
+
+        key = os.environ.get("GEMINI_API_KEY", "")
+        loop_id = id(asyncio.get_running_loop())
+        if (
+            self._gemini_cache is None
+            or self._gemini_cache[0] != key
+            or self._gemini_cache[1] != loop_id
+        ):
+            self._gemini_cache = (key, loop_id, genai_mod.Client())
+        return self._gemini_cache[2].aio
 
     async def find(
         self, image_bgr: NDArray[np.uint8], target_pixel: tuple[float, float]
@@ -422,7 +465,7 @@ class ObjectFinder:
         started = time.perf_counter()
         raw = await self._ask(
             NAMED_INSTRUCTIONS,
-            [(f"Find: {description}", encode_jpeg(image_bgr))],
+            [(f"Find: {description}", _encode_vision_jpeg(image_bgr))],
             NAMED_SCHEMA,
             "named_object",
         )
@@ -458,8 +501,9 @@ class ObjectFinder:
         cx2, cy2 = min(x2 + pad_x, width), min(y2 + pad_y, height)
         crop = image_bgr[cy1:cy2, cx1:cx2]
         scale = max(1.0, REBOX_MIN_SIDE_PX / max(crop.shape[:2]))
-        enlarged = cv2.resize(
-            crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+        enlarged = cast(
+            NDArray[np.uint8],
+            cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC),
         )
         started = time.perf_counter()
         raw = await self._ask(
@@ -578,7 +622,10 @@ class ObjectFinder:
         the call's seconds."""
         started = time.perf_counter()
         photos = [
-            (f"View {i}. {caption}", encode_jpeg(image))
+            (
+                f"View {i}. {caption}",
+                _encode_vision_jpeg(image, max_side_px=800, quality=82),
+            )
             for i, (caption, image) in enumerate(views)
         ]
         raw = await self._ask(VIEWS_INSTRUCTIONS, photos, VIEWS_SCHEMA, "view_objects")
@@ -619,18 +666,17 @@ class ObjectFinder:
                     model=self.model, instructions=QUESTION_INSTRUCTIONS, input=prompt
                 )
             return response.output_text.strip()
-        from google import genai
         from google.genai import types
 
-        async with genai.Client().aio as client:
-            response = await client.models.generate_content(
-                model=self.model,
-                contents=[prompt],
-                config=types.GenerateContentConfig(
-                    system_instruction=QUESTION_INSTRUCTIONS,
-                    thinking_config=_gemini_thinking_low(self.model, types),
-                ),
-            )
+        aio = self._gemini_aio()
+        response = await aio.models.generate_content(
+            model=self.model,
+            contents=[prompt],
+            config=types.GenerateContentConfig(
+                system_instruction=QUESTION_INSTRUCTIONS,
+                thinking_config=_gemini_thinking_fast(self.model, types),
+            ),
+        )
         return (response.text or "").strip()
 
     async def decide_hand_intent(
@@ -698,7 +744,7 @@ class ObjectFinder:
             response = await client.responses.create(
                 model=self.model,
                 instructions=instructions,
-                input=[{"role": "user", "content": content}],
+                input=cast(list, [{"role": "user", "content": content}]),
                 text={
                     "format": {
                         "type": "json_schema",
@@ -716,33 +762,39 @@ class ObjectFinder:
         captioned_images: list[tuple[str, bytes]],
         schema: dict,
     ) -> str:
-        from google import genai
         from google.genai import types
 
         contents: list = []
         for caption, jpeg in captioned_images:
             contents.append(caption)
             contents.append(types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"))
-        async with genai.Client().aio as client:
-            response = await client.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=instructions,
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    thinking_config=_gemini_thinking_low(self.model, types),
-                ),
-            )
+        aio = self._gemini_aio()
+        response = await aio.models.generate_content(
+            model=self.model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=instructions,
+                response_mime_type="application/json",
+                response_json_schema=schema,
+                thinking_config=_gemini_thinking_fast(self.model, types),
+            ),
+        )
         return response.text or ""
 
 
-def _gemini_thinking_low(model: str, types_mod: object) -> object | None:
+def _gemini_thinking_fast(
+    model: str, types_mod: object
+) -> genai_types.ThinkingConfig | None:
+    thinking_cls = getattr(types_mod, "ThinkingConfig", None)
+    level_cls = getattr(types_mod, "ThinkingLevel", None)
+    if thinking_cls is None or level_cls is None:
+        return None
     if model.startswith("gemini-4"):
-        thinking_cls = getattr(types_mod, "ThinkingConfig", None)
-        level_cls = getattr(types_mod, "ThinkingLevel", None)
-        if thinking_cls is not None and level_cls is not None:
-            return thinking_cls(thinking_level=level_cls.LOW)
+        # Gemini 4 models (including gemini-4-hydrogen) support LOW/MEDIUM/HIGH/XHIGH;
+        # MINIMAL is unsupported on Gemini 4 and raises HTTP 400 INVALID_ARGUMENT.
+        return cast(
+            "genai_types.ThinkingConfig", thinking_cls(thinking_level=level_cls.LOW)
+        )
     return None
 
 
@@ -755,7 +807,10 @@ def _enlarged(crop: NDArray[np.uint8]) -> NDArray[np.uint8]:
     if longest >= HAND_CLOSE_UP_MIN_PX:
         return crop
     scale = HAND_CLOSE_UP_MIN_PX / longest
-    return cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return cast(
+        NDArray[np.uint8],
+        cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC),
+    )
 
 
 def _parse(

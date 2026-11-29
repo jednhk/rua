@@ -17,7 +17,15 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 BINARY="$REPO/target/release/hebbian-rua-server"
+MEDIA_BINARY="$REPO/target/release/hebbian-rua-media"
 WRIST_CAMERA="${WRIST_CAMERA:-/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0}"
+
+if [[ ! -e "$WRIST_CAMERA" && -d /dev/v4l/by-id ]]; then
+    mapfile -t candidates < <(find /dev/v4l/by-id -maxdepth 1 -name '*-video-index0' ! -iname '*Integrated_Webcam*' | sort)
+    if [[ "${#candidates[@]}" -eq 1 ]]; then
+        WRIST_CAMERA="${candidates[0]}"
+    fi
+fi
 
 if [[ ! -e "$WRIST_CAMERA" ]]; then
     echo "Wrist camera not found at: $WRIST_CAMERA" >&2
@@ -39,12 +47,14 @@ for arg in "$@"; do
     [[ "$arg" == "--phone" ]] && remote=()
 done
 
-if [[ ! -x "$BINARY" || " $* " == *" --rebuild "* ]]; then
-    echo "Building the station (release; needs clang-21 and mold)..."
+if [[ ! -x "$BINARY" || ! -x "$MEDIA_BINARY" || " $* " == *" --rebuild "* ]]; then
+    echo "Building the station and USB/LiveKit media companion (release; needs clang-21 and mold)..."
     (cd "$REPO" && CC=clang-21 CXX=clang++-21 cargo build --release --locked \
         -p hebbian-rua-server -p livekit-cameras)
 fi
 
-echo "Starting the station with wrist camera $WRIST_CAMERA"
+export HEBBIAN_MEDIA="${HEBBIAN_MEDIA:-$MEDIA_BINARY}"
+
+echo "Starting the station with direct USB wrist camera $WRIST_CAMERA"
 exec "$BINARY" serve --no-recording "${remote[@]}" \
     --camera "wrist=$WRIST_CAMERA"

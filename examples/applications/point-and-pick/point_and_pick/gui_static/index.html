@@ -262,6 +262,47 @@
       font-family: var(--mono);
       backdrop-filter: blur(4px);
     }
+    .cam-tag.usb {
+      background: rgba(21, 128, 61, 0.82);
+      border-color: rgba(74, 222, 128, 0.55);
+      color: #dcfce7;
+      font-weight: 700;
+    }
+    .cam-tag.livekit {
+      background: rgba(3, 105, 161, 0.82);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #e0f2fe;
+      font-weight: 700;
+    }
+    .qr-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin: 10px 0;
+    }
+    .qr-box img {
+      background: #fff;
+      padding: 8px;
+      border-radius: 8px;
+      width: 210px;
+      height: 210px;
+      object-fit: contain;
+    }
+    .invite-field {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
     .empty-stage {
       flex: 1;
       display: flex;
@@ -546,14 +587,15 @@
     <button class="small primary" onclick="saveGeminiKey()">Save Key</button>
     <label>Thinking
       <select id="opt-thinking" onchange="changeThinking()" style="background:var(--bg); border:1px solid var(--border); color:var(--text); border-radius:5px; padding:3px 6px;">
-        <option value="low">Low</option>
-        <option value="medium" selected>Medium</option>
+        <option value="low" selected>Low</option>
+        <option value="medium">Medium</option>
         <option value="high">High</option>
+        <option value="xhigh">XHigh</option>
       </select>
     </label>
     <span style="color:#334155;">|</span>
     <label><input type="checkbox" id="opt-headless" /> Sim headless (no MuJoCo 3D window)</label>
-    <label><input type="checkbox" id="opt-phone" /> Real with LiveKit phone camera (<code>--phone</code>)</label>
+    <label><input type="checkbox" id="opt-phone" checked /> Real with LiveKit phone camera (<code>--phone</code>)</label>
     <span style="color:#334155;">|</span>
     <label><input type="checkbox" id="opt-jaws-flipped" /> Jaws flipped (arm 5B7B008348)</label>
     <label>Gripper range (rad) <input type="number" id="opt-gripper-range" step="0.005" value="1.905" /></label>
@@ -565,7 +607,10 @@
 
   <div id="halt-banner">
     <span id="halt-reason">Arm halted. Physically inspect the arm before resuming.</span>
-    <button class="small" onclick="runAction('clear_halt')">Acknowledge &amp; Resume</button>
+    <div style="display:flex; gap:8px;">
+      <button id="btn-retry-lease" class="small primary" style="display:none;" onclick="runAction('acquire_lease')">Retry Arm Lease</button>
+      <button class="small" onclick="runAction('clear_halt')">Acknowledge &amp; Resume</button>
+    </div>
   </div>
 
   <main>
@@ -575,6 +620,7 @@
           <span>Live Cameras</span>
           <div style="display:flex; gap:6px; align-items:center;">
             <span id="cam-config-badge" style="font-family:var(--mono); font-size:11px; color:var(--muted);"></span>
+            <button id="btn-phone-invite" class="small sim-btn" style="display:none;" onclick="openPhoneModal()">Phone Scene (LiveKit)</button>
             <button id="btn-overview" class="small" style="display:none;" onclick="toggleOverview()">Show Overview</button>
           </div>
         </div>
@@ -703,6 +749,51 @@
     </div>
   </div>
 
+  <div id="phone-modal" class="modal-backdrop">
+    <div class="modal" style="max-width:460px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+        <h3 style="margin:0;">Phone Scene Camera (LiveKit)</h3>
+        <span id="phone-live-pill" class="pill">Waiting</span>
+      </div>
+      <p style="margin-bottom:10px; font-size:12.5px;">
+        Stream your phone as <code>phone_scene</code> over LiveKit while the wrist camera stays on direct USB capture for minimum latency.
+      </p>
+      <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
+        <label style="font-size:12px; color:var(--muted);">Label</label>
+        <input id="phone-label-input" class="invite-field" value="scene" style="flex:1;" placeholder="scene (streams as phone_scene)" />
+        <button id="btn-create-invite" class="small primary" onclick="requestPhoneInvite()">New Invite</button>
+      </div>
+      <div id="phone-local-only-warn" style="display:none; padding:10px; border-radius:8px; background:var(--real-bg); border:1px solid rgba(245,158,11,0.45); color:#fde68a; font-size:12px; margin-bottom:10px;">
+        Station is running in local-only camera mode (LiveKit disabled).
+        <div style="margin-top:8px;">
+          <button class="small real-btn" onclick="restartRealWithPhone()">Restart Real Station with LiveKit</button>
+        </div>
+      </div>
+      <div id="phone-invite-body" style="display:none;">
+        <div class="qr-box">
+          <img id="phone-qr-img" alt="Phone camera LiveKit QR code" />
+          <span id="phone-cam-name" style="font-family:var(--mono); font-size:12px; color:var(--text);"></span>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">
+          <input id="phone-invite-url" class="invite-field" readonly onclick="this.select()" />
+          <button class="small" onclick="copyPhoneInvite()">Copy</button>
+          <a id="phone-open-link" href="#" target="_blank" rel="noreferrer" style="color:var(--sim); font-size:12px; white-space:nowrap;">Open ↗</a>
+        </div>
+        <div id="phone-copy-status" style="font-size:11px; color:var(--ok); min-height:15px;"></div>
+        <details style="margin-top:4px; font-size:12px; color:var(--muted);">
+          <summary style="cursor:pointer;">Manual LiveKit connection</summary>
+          <div style="display:grid; gap:6px; margin-top:8px;">
+            <div>LiveKit Server URL <input id="phone-server-url" class="invite-field" readonly onclick="this.select()" /></div>
+            <div>Publishing Token (1h) <input id="phone-pub-token" class="invite-field" readonly onclick="this.select()" /></div>
+          </div>
+        </details>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button onclick="closePhoneModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let appState = null;
     let allLogs = [];
@@ -711,6 +802,7 @@
     let showOverview = false;
     let activeCameraKey = '';
     let cameraGeneration = 0;
+    let lastAutoShownInviteUrl = '';
 
     async function api(path, body) {
       const res = await fetch(path, {
@@ -796,6 +888,106 @@
     function togglePhoneLock() {
       const locked = document.getElementById('opt-phone-lock').checked;
       runAction('set_phone_lock', { locked });
+    }
+
+    async function openPhoneModal() {
+      document.getElementById('phone-modal').classList.add('open');
+      if (!appState || !appState.phone_invite) {
+        await requestPhoneInvite();
+      }
+    }
+
+    function closePhoneModal() {
+      document.getElementById('phone-modal').classList.remove('open');
+    }
+
+    async function requestPhoneInvite() {
+      const btn = document.getElementById('btn-create-invite');
+      const label = document.getElementById('phone-label-input').value.trim() || 'scene';
+      btn.disabled = true;
+      btn.textContent = 'Creating…';
+      document.getElementById('phone-copy-status').textContent = '';
+      try {
+        const res = await api('/api/phone-invite', { label });
+        document.getElementById('phone-local-only-warn').style.display =
+          res.local_only ? 'block' : 'none';
+        if (res.ok && res.invite) {
+          if (appState) appState.phone_invite = res.invite;
+          renderPhoneInvite();
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'New Invite';
+      }
+    }
+
+    async function copyPhoneInvite() {
+      const url = document.getElementById('phone-invite-url').value;
+      if (!url) return;
+      const status = document.getElementById('phone-copy-status');
+      try {
+        await navigator.clipboard.writeText(url);
+        status.textContent = 'Invite link copied to clipboard.';
+      } catch (_) {
+        document.getElementById('phone-invite-url').select();
+        status.textContent = 'Selected link — press Ctrl+C to copy.';
+      }
+    }
+
+    async function restartRealWithPhone() {
+      document.getElementById('opt-phone').checked = true;
+      document.getElementById('phone-local-only-warn').style.display = 'none';
+      lastAutoShownInviteUrl = '';
+      await api('/api/launch', { mode: 'real', headless: false, phone: true });
+    }
+
+    function renderPhoneInvite() {
+      const s = appState;
+      const invite = s && s.phone_invite;
+      const btn = document.getElementById('btn-phone-invite');
+      const showBtn = Boolean(
+        s && (s.mode === 'real' || invite || (s.livekit_configured && s.phase === 'connected' && s.mode !== 'sim'))
+      );
+      btn.style.display = showBtn ? 'inline-block' : 'none';
+
+      const pill = document.getElementById('phone-live-pill');
+      const body = document.getElementById('phone-invite-body');
+      if (!invite) {
+        body.style.display = 'none';
+        pill.className = 'pill';
+        pill.textContent = s && s.livekit_configured ? 'Ready to Invite' : 'No LiveKit';
+        btn.textContent = 'Phone Scene (LiveKit)';
+        return;
+      }
+
+      body.style.display = 'block';
+      document.getElementById('phone-local-only-warn').style.display = 'none';
+      document.getElementById('phone-qr-img').src = invite.qr_code_image || '';
+      document.getElementById('phone-cam-name').textContent =
+        `Streams as ${invite.camera_name} (scan QR on phone)`;
+      document.getElementById('phone-invite-url').value = invite.url || '';
+      document.getElementById('phone-open-link').href = invite.url || '#';
+      document.getElementById('phone-server-url').value = invite.server_url || '';
+      document.getElementById('phone-pub-token').value = invite.publishing_token || '';
+
+      const isStreaming = Boolean(
+        invite.streaming || (s.profile && s.profile.scene_camera === invite.camera_name && s.cameras && s.cameras[invite.camera_name] && s.cameras[invite.camera_name].width > 0)
+      );
+      if (isStreaming) {
+        pill.className = 'pill ok';
+        pill.textContent = `${invite.camera_name} · Live`;
+        btn.className = 'small primary';
+        btn.textContent = `${invite.camera_name} · Live`;
+      } else {
+        pill.className = 'pill real';
+        pill.textContent = `Waiting for ${invite.camera_name}`;
+        btn.className = 'small real-btn';
+        btn.textContent = `Join Phone (${invite.camera_name})`;
+        if (invite.url && invite.url !== lastAutoShownInviteUrl) {
+          lastAutoShownInviteUrl = invite.url;
+          document.getElementById('phone-modal').classList.add('open');
+        }
+      }
     }
 
     function toggleDrawer() {
@@ -886,8 +1078,10 @@
       haltBanner.classList.toggle('show', Boolean(s.halted));
       if (s.halt_reason) {
         document.getElementById('halt-reason').textContent =
-          `HALTED: ${s.halt_reason} — Inspect the arm before resuming.`;
+          `HALTED: ${s.halt_reason}`;
       }
+      document.getElementById('btn-retry-lease').style.display =
+        (connected && !s.lease_held) ? 'inline-block' : 'none';
 
       // Header buttons
       document.getElementById('btn-disconnect').style.display = (connected || launching) ? 'inline-block' : 'none';
@@ -913,8 +1107,12 @@
       document.getElementById('btn-overview').style.display = hasOverview ? 'inline-block' : 'none';
 
       if (p) {
+        const usbTag = p.wrist_direct_usb
+          ? (s.media_direct ? 'USB direct (no proxy)' : 'USB direct')
+          : (p.mode === 'sim' ? 'sim socket' : 'snapshot');
         document.getElementById('cam-config-badge').textContent =
-          `${p.config_file || ''} · wrist=${p.wrist_camera}` + (p.scene_camera ? ` · scene=${p.scene_camera}` : ' · wrist-only');
+          `${p.config_file || ''} · wrist=${p.wrist_camera} [${usbTag}]` +
+          (p.scene_camera ? ` · scene=${p.scene_camera} [LiveKit]` : ' · waiting for phone_scene');
         document.getElementById('tel-profile').textContent =
           `${p.jaws_flipped ? 'flipped' : 'std'} · ${Number(p.gripper_range_rad).toFixed(3)} rad`;
         if (document.activeElement !== document.getElementById('opt-gripper-range')) {
@@ -964,14 +1162,21 @@
       }
 
       // Action button enablement
-      const canAct = connected && !s.busy && !s.halted;
-      ['act-observe', 'act-survey', 'act-scene', 'act-drop', 'btn-send'].forEach(id => {
+      const hasLease = connected && Boolean(s.lease_held);
+      const canAct = hasLease && !s.busy && !s.halted;
+      ['act-observe', 'act-survey', 'act-drop', 'btn-send'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = !canAct;
       });
-      document.getElementById('act-enable').disabled = !connected;
-      document.getElementById('act-disable').disabled = !connected;
+      const actScene = document.getElementById('act-scene');
+      if (actScene) actScene.disabled = !(connected && sceneAvail && !s.busy);
+      if (targetAgent === 'scene' && connected && sceneAvail && !s.busy) {
+        document.getElementById('btn-send').disabled = false;
+      }
+      document.getElementById('act-enable').disabled = !hasLease;
+      document.getElementById('act-disable').disabled = !hasLease;
 
+      renderPhoneInvite();
       renderCameras(false);
       renderContext();
     }
@@ -1007,15 +1212,32 @@
           <div class="cam-tile">
             <img id="cam-img-${name}" alt="${name}" />
             <div class="cam-overlay">
-              <span class="cam-tag">${name}</span>
+              <div style="display:flex; gap:5px; align-items:center;">
+                <span class="cam-tag">${name}</span>
+                <span class="cam-tag" id="cam-src-${name}" style="display:none;"></span>
+              </div>
               <span class="cam-tag" id="cam-meta-${name}">loading…</span>
             </div>
           </div>
         `).join('');
-        cams.forEach((name, idx) => startCameraPullLoop(name, gen, idx === 0 ? 55 : 180));
+        cams.forEach((name, idx) => startCameraPullLoop(name, gen, idx === 0 ? 22 : 120));
       }
       for (const name of cams) {
         const meta = (s.cameras && s.cameras[name]) || {};
+        const srcEl = document.getElementById(`cam-src-${name}`);
+        if (srcEl) {
+          if (meta.direct_usb) {
+            srcEl.style.display = 'inline-block';
+            srcEl.className = 'cam-tag usb';
+            srcEl.textContent = 'USB DIRECT';
+          } else if (meta.transport === 'livekit' || name.startsWith('phone_')) {
+            srcEl.style.display = 'inline-block';
+            srcEl.className = 'cam-tag livekit';
+            srcEl.textContent = 'LIVEKIT';
+          } else {
+            srcEl.style.display = 'none';
+          }
+        }
         const el = document.getElementById(`cam-meta-${name}`);
         if (!el) continue;
         if (meta.error) {
@@ -1031,21 +1253,27 @@
       const target = document.getElementById(`cam-img-${name}`);
       if (!target || gen !== cameraGeneration) return;
       let prevObjectUrl = null;
+      let lastSeq = 0;
 
       async function pump() {
         while (gen === cameraGeneration && document.body.contains(target)) {
           if (document.hidden) {
-            await new Promise(r => setTimeout(r, 400));
+            await new Promise(r => setTimeout(r, 350));
             continue;
           }
           const started = performance.now();
+          let gotNewFrame = false;
           try {
-            const res = await fetch(`/api/camera/${encodeURIComponent(name)}.jpg?t=${Date.now()}`, {
-              cache: 'no-store',
-            });
-            if (res.ok) {
+            const url = lastSeq > 0
+              ? `/api/camera/${encodeURIComponent(name)}.jpg?after=${lastSeq}`
+              : `/api/camera/${encodeURIComponent(name)}.jpg?t=${Date.now()}`;
+            const res = await fetch(url, { cache: 'no-store' });
+            if (res.status === 200) {
+              const hdrSeq = parseInt(res.headers.get('x-frame-seq') || '0', 10);
+              if (hdrSeq > 0) lastSeq = hdrSeq;
               const blob = await res.blob();
               if (blob.size > 0 && gen === cameraGeneration) {
+                gotNewFrame = true;
                 const nextUrl = URL.createObjectURL(blob);
                 const pre = new Image();
                 pre.src = nextUrl;
@@ -1060,10 +1288,11 @@
               }
             }
           } catch (_) {
-            // Transient disconnect or server restart; retry smoothly.
+            lastSeq = 0;
           }
           const elapsed = performance.now() - started;
-          const wait = Math.max(25, intervalMs - elapsed);
+          const targetWait = gotNewFrame ? intervalMs : Math.min(intervalMs, 14);
+          const wait = Math.max(8, targetWait - elapsed);
           await new Promise(r => setTimeout(r, wait));
         }
         if (prevObjectUrl) URL.revokeObjectURL(prevObjectUrl);

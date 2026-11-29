@@ -77,13 +77,19 @@ def main(
         SCENE_CAMERA: SCENE_CAMERA,
     }
     renderer: mujoco.Renderer | None = None
+    # WHY: The model's "gripper_frame" site (the tool point, just in front of
+    # the jaws) draws as a small grey sphere in every camera image, and the
+    # vision model listed it as a ball. Sites are markers, not objects: hide
+    # them in the camera images (the MuJoCo window still shows them).
+    no_sites = mujoco.MjvOption()
+    no_sites.sitegroup[:] = 0
 
     def render(camera: str) -> bytes:
         nonlocal renderer
         # Created on first use, on this thread, which owns the GL context.
         if renderer is None:
             renderer = mujoco.Renderer(model, FRAME_HEIGHT, FRAME_WIDTH)
-        renderer.update_scene(data, camera=camera_views[camera])
+        renderer.update_scene(data, camera=camera_views[camera], scene_option=no_sites)
         encoded = io.BytesIO()
         Image.fromarray(renderer.render()).save(encoded, format="JPEG", quality=85)
         return encoded.getvalue()

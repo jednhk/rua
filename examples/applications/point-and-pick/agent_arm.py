@@ -58,6 +58,11 @@ from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
 from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill, OverviewNTurn
 from point_and_pick.skills.router import SkillRouter
+from point_and_pick.skills.sequence import (
+    PickAndDrop,
+    execute_direct_intent,
+    parse_direct_intent,
+)
 from point_and_pick.skills.survey import FindItem, ObserveWorkspace
 from point_and_pick.station_frames import decode_jpeg
 from point_and_pick.workspace import go_high
@@ -177,6 +182,7 @@ async def _run(
                     TrackNPickSide(ctx),
                     TrackNDropTop(ctx),
                     TrackNDropSide(ctx),
+                    PickAndDrop(ctx),
                 ]
                 scene: SceneFeed | None = None
                 if scene_camera is not None:
@@ -223,6 +229,13 @@ async def _run(
                 while True:
                     request = (await asyncio.to_thread(input, "> ")).strip()
                     if not request:
+                        continue
+                    direct = parse_direct_intent(request)
+                    if direct is not None:
+                        reply, res = await execute_direct_intent(ctx, router, direct)
+                        print(f"Agent: {reply}")
+                        if res.halt:
+                            break
                         continue
                     # Every request starts from the survey pose (high, camera
                     # tilted down at the table, base turn kept).

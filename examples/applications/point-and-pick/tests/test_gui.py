@@ -3,20 +3,25 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
+import numpy as np
 from google.genai import types as genai_types
 from point_and_pick import grasp_pose
 from point_and_pick.arm_config import ArmProfileConfig, config_path_for
 from point_and_pick.gui_runtime import (
+    CameraMetrics,
     GuiController,
+    _jpeg_dimensions,
     detect_mode_from_cameras,
+    normalize_phone_label,
+    parse_phone_invite,
+    resolve_media_endpoint,
     resolve_profile,
 )
 from point_and_pick.gui_server import GuiServer
-from point_and_pick.object_finder import ObjectFinder
+from point_and_pick.object_finder import ObjectFinder, encode_jpeg
 from point_and_pick.shared_context import SharedContext, context_file_for
 from point_and_pick.skills.agent_loop import AgentLoop
 from point_and_pick.skills.arm import ArmContext
@@ -36,7 +41,9 @@ from point_and_pick.workspace import survey_file_for
 from point_and_pick.wrist_camera import WristCameraCalibration
 
 from hebbian_rua import RobotTools, StationClient
+from hebbian_rua.client.contract.station_api import PhoneInvite
 from hebbian_rua.client.llm.gemini import GeminiRobotTools
+from hebbian_rua.client.station_types import CameraJpeg
 
 SAMPLE_WRIST = {
     "camera": "wrist",
@@ -184,7 +191,7 @@ class GuiProfileTests(unittest.TestCase):
         loop = AgentLoop(router)
         self.assertEqual(loop.provider, "gemini")
         self.assertEqual(loop.model, "gemini-4-carbon")
-        self.assertEqual(loop.thinking_level, "medium")
+        self.assertEqual(loop.thinking_level, "low")
 
         adapter = GeminiRobotTools(cast(RobotTools, router))
         decls = adapter.tools[0].function_declarations
@@ -369,10 +376,7 @@ class GuiServerTests(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *_: object) -> None:
                 return None
 
-        with patch(
-            "google.genai.Client",
-            return_value=SimpleNamespace(aio=FakeAioClient()),
-        ):
+        with patch.object(loop, "_gemini_aio", return_value=FakeAioClient()):
             reply = await loop.handle(
                 AgentEvent("task", {"type": "task", "request": "What was seen?"})
             )
@@ -391,10 +395,19 @@ class GuiServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 404)
 
         self.controller._jpegs["wrist"] = b"\xff\xd8\xffdemo\xff\xd9"
+        self.controller.cameras["wrist"] = CameraMetrics(
+            transport="usb-direct", direct_usb=True, seq=7
+        )
         status, headers, body = await self._http("GET", "/api/camera/wrist.jpg")
         self.assertEqual(status, 200)
         self.assertEqual(headers["content-type"], "image/jpeg")
+        self.assertEqual(headers["x-frame-seq"], "7")
         self.assertEqual(body, b"\xff\xd8\xffdemo\xff\xd9")
+
+        status, headers, body = await self._http("GET", "/api/camera/wrist.jpg?after=7")
+        self.assertEqual(status, 204)
+        self.assertEqual(headers["x-frame-seq"], "7")
+        self.assertEqual(body, b"")
 
         reader, writer = await asyncio.open_connection("127.0.0.1", self.server.port)
         try:
@@ -410,3 +423,111 @@ class GuiServerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def test_phone_invite_endpoint_and_label_normalization(self) -> None:
+        self.assertEqual(normalize_phone_label("scene"), "scene")
+        self.assertEqual(normalize_phone_label("phone_scene"), "scene")
+        self.assertEqual(normalize_phone_label("Table-Left"), "table_left")
+        self.assertEqual(normalize_phone_label("   "), "scene")
+
+        fake_invite = PhoneInvite(
+            camera_name="phone_scene",
+            qr_code_image="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            url="https://hebbian-robotics.github.io/livekit-cameras/#url=wss%3A%2F%2Fdemo.livekit.cloud&token=tok123",
+        )
+        parsed = parse_phone_invite(fake_invite, label="scene")
+        self.assertEqual(parsed["camera_name"], "phone_scene")
+        self.assertEqual(parsed["server_url"], "wss://demo.livekit.cloud")
+        self.assertEqual(parsed["publishing_token"], "tok123")
+        self.assertEqual(
+            parsed["camera_page_url"],
+            "https://hebbian-robotics.github.io/livekit-cameras/",
+        )
+
+        class FakeInviteStation:
+            last_label: str = ""
+
+            async def phone_invite(self, label: str) -> PhoneInvite:
+                self.last_label = label
+                return fake_invite
+
+        fake_station = FakeInviteStation()
+        self.controller.station = cast(StationClient, fake_station)
+        try:
+            status, _, body = await self._http(
+                "POST", "/api/phone-invite", {"label": "phone_scene"}
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(fake_station.last_label, "scene")
+            self.assertEqual(payload["invite"]["camera_name"], "phone_scene")
+            snap_invite = cast(
+                dict[str, object], self.controller.snapshot()["phone_invite"]
+            )
+            self.assertEqual(snap_invite["camera_name"], "phone_scene")
+        finally:
+            self.controller.station = None
+
+    async def test_direct_usb_media_endpoint_and_zero_reencode_passthrough(
+        self,
+    ) -> None:
+        async def handle_media(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            data = b'[{"name":"wrist","available":true}]'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
+                + data
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        media_srv = await asyncio.start_server(handle_media, "127.0.0.1", 0)
+        port = media_srv.sockets[0].getsockname()[1]
+        media_url = f"http://127.0.0.1:{port}"
+        try:
+            override, usb_names = await resolve_media_endpoint(
+                "http://127.0.0.1:9999", env={"HEBBIAN_MEDIA_SERVER": media_url}
+            )
+            self.assertEqual(override, media_url)
+            self.assertEqual(usb_names, {"wrist"})
+        finally:
+            media_srv.close()
+            await media_srv.wait_closed()
+
+        raw_img = np.zeros((480, 640, 3), dtype=np.uint8)
+        raw_jpeg = encode_jpeg(raw_img)
+        self.assertEqual(_jpeg_dimensions(raw_jpeg), (640, 480))
+
+        class FakeUsbStation:
+            async def camera_jpeg(self, camera: str) -> CameraJpeg:
+                return CameraJpeg(raw_jpeg, (1.0, 1.01), 123_456_789)
+
+        ctx = ArmContext(
+            cast(StationClient, FakeUsbStation()),
+            cast(Any, None),
+            "arm",
+            "wrist",
+            WristCameraCalibration.from_dict(SAMPLE_WRIST),
+            ObjectFinder(),
+        )
+        self.controller.cameras["wrist"] = CameraMetrics(
+            transport="usb-direct", direct_usb=True
+        )
+        fresh = await self.controller._poll_wrist_camera(
+            cast(StationClient, FakeUsbStation()), ctx, "wrist"
+        )
+        self.assertTrue(fresh)
+        # Exact USB JPEG bytes passed straight through without re-encoding.
+        self.assertIs(self.controller._jpegs["wrist"], raw_jpeg)
+        self.assertEqual(self.controller.cameras["wrist"].seq, 1)
+        # Duplicate timestamp is skipped cleanly.
+        duplicate = await self.controller._poll_wrist_camera(
+            cast(StationClient, FakeUsbStation()), ctx, "wrist"
+        )
+        self.assertFalse(duplicate)
+        self.assertEqual(self.controller.cameras["wrist"].seq, 1)
