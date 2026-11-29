@@ -169,13 +169,16 @@ async def find_located(
             failed = await go_observe(ctx, entry.angle_deg)
             if failed is not None:
                 return failed
-            found = await locate(ctx, Target(label=entry.label))
-            if isinstance(found, Located):
-                return (
-                    found,
-                    f"turned to {entry.angle_deg:+.0f} deg, where the "
-                    f"{entry.source} camera saw {entry.label!r}",
-                )
+            # Look by the survey's label, then by the user's own words; a sighting cut
+            # off at the frame edge still gives the pick a place to start from.
+            for label in dict.fromkeys((entry.label, description)):
+                found = await locate(ctx, Target(label=label))
+                if isinstance(found, Located):
+                    return (
+                        found,
+                        f"turned to {entry.angle_deg:+.0f} deg, where the "
+                        f"{entry.source} camera saw {entry.label!r}",
+                    )
     _log(ctx, f"Find: {description!r} isn't in the survey either")
     return SkillResult.error(
         f"can't find {description!r}",
