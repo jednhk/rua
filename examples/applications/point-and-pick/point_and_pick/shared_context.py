@@ -25,12 +25,17 @@ CONTEXT_FILE = Path(__file__).resolve().parents[1] / "runs" / "shared_context.js
 Source = Literal["wrist", "scene"]
 
 
-def context_file_for(mode: str) -> Path:
-    """Keep simulator and real-arm workspace memories in separate files."""
-    if mode == "real":
+def context_file_for(mode: str, robot_name: str | None = None) -> Path:
+    """Keep simulator, real-arm, and multi-robot workspace memories in separate files."""
+    if mode == "real" and not robot_name:
         return CONTEXT_FILE
-    safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in mode)
-    return CONTEXT_FILE.with_name(f"shared_context_{safe}.json")
+    safe_mode = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in mode)
+    if not robot_name:
+        return CONTEXT_FILE.with_name(f"shared_context_{safe_mode}.json")
+    safe_name = "".join(
+        c if c.isalnum() or c in ("-", "_") else "_" for c in robot_name
+    )
+    return CONTEXT_FILE.with_name(f"shared_context_{safe_mode}_{safe_name}.json")
 
 
 @dataclass(frozen=True)

@@ -31,7 +31,9 @@ for arg in "$@"; do
         *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
     esac
 done
-export MUJOCO_GL="${MUJOCO_GL:-egl}"
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    export MUJOCO_GL="${MUJOCO_GL:-egl}"
+fi
 
 APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO="$(cd "$APP/../../.." && pwd)"
@@ -63,7 +65,7 @@ fi
 rm -rf "$WORK" && mkdir -p "$WORK"
 pids=()
 cleanup() {
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
     echo "Stopped the simulated station and MuJoCo."
 }
@@ -99,14 +101,20 @@ if [[ -z "${SIM_HEADLESS:-}" && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}"
         export PYGLFW_LIBRARY_VARIANT="${PYGLFW_LIBRARY_VARIANT:-x11}"
     fi
 fi
+scene_args=()
+if [[ -n "${SIM_SCENE_XML:-}" ]]; then
+    scene_args=(--scene-xml "$SIM_SCENE_XML")
+fi
 echo "Starting MuJoCo with the table scene ${viewer:+and its window }(log: $WORK/mujoco.log)..."
 (cd "$REPO" && uv run --project "$FIXTURE" --no-sync python \
-    "$APP/sim/run_sim.py" --socket-directory "$WORK" "${viewer[@]}") >"$WORK/mujoco.log" 2>&1 &
+    "$APP/sim/run_sim.py" --socket-directory "$WORK" ${scene_args[@]+"${scene_args[@]}"} ${viewer[@]+"${viewer[@]}"}) >"$WORK/mujoco.log" 2>&1 &
 pids+=($!)
 
-echo "Writing exact calibrations for the simulated cameras..."
-(cd "$REPO" && uv run --project "$FIXTURE" --no-sync python \
-    "$APP/sim/make_sim_calibration.py" "$WORK")
+if [[ -z "${SIM_SKIP_CALIBRATION:-}" ]]; then
+    echo "Writing exact calibrations for the simulated cameras..."
+    (cd "$REPO" && uv run --project "$FIXTURE" --no-sync python \
+        "$APP/sim/make_sim_calibration.py" "$WORK")
+fi
 
 cat <<EOF
 
@@ -129,7 +137,7 @@ EOF
 if ((watch)); then
     echo "Opening the camera window (Q in it closes it; the sim keeps running)..."
     (cd "$APP" && uv run --project "$REPO/examples/python" --no-sync python \
-        sim/watch_cameras.py "${watch_args[@]}") || true
+        sim/watch_cameras.py ${watch_args[@]+"${watch_args[@]}"}) || true
     echo "Camera window closed. The sim is still running; Ctrl+C stops it."
 fi
 wait

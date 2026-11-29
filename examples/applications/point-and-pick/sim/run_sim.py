@@ -16,6 +16,7 @@ sim/start_sim.sh does all of this for you and opens the window when it can.
 import io
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -53,9 +54,12 @@ VIEWER_EVERY_S = 1 / 30
 command_line = cyclopts.App(help=__doc__)
 
 
-def settings_for(timestep_seconds: float | None) -> MujocoSettings:
+def settings_for(
+    timestep_seconds: float | None, scene_xml: Path | None = None
+) -> MujocoSettings:
     extra = {} if timestep_seconds is None else {"timestep_seconds": timestep_seconds}
-    return MujocoSettings(environment=TABLE_SCENE, **extra)
+    env_path = scene_xml or Path(os.environ.get("SIM_SCENE_XML") or TABLE_SCENE)
+    return MujocoSettings(environment=env_path, **extra)
 
 
 @command_line.default
@@ -63,12 +67,13 @@ def main(
     socket_directory: Path,
     *,
     timestep_seconds: float | None = None,
+    scene_xml: Path | None = None,
     viewer: bool = False,
 ) -> None:
     configs = load_station_arms(socket_directory)
     if len(configs) != 1:
         raise SystemExit("Point and Pick's sim expects one arm (profiles/single.toml)")
-    settings = settings_for(timestep_seconds)
+    settings = settings_for(timestep_seconds, scene_xml)
     model, data = build_scene(configs, settings)
     (arm,) = configs
     camera_views: dict[str, mujoco.MjvCamera | str] = {
