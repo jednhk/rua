@@ -38,10 +38,10 @@ sys.path.insert(0, str(FIXTURE))
 sys.path.insert(0, str(HERE))
 
 import cyclopts  # noqa: E402
-from arm_config import ArmConfig, load_station_arms  # noqa: E402
-from mujoco_runtime import mujoco  # noqa: E402
+from arm_config import ArmConfig, load_station_arms  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
+from mujoco_runtime import mujoco  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 from run_sim import OBJECTS_FILE, settings_for  # noqa: E402
-from scene import build_scene, scene_name  # noqa: E402
+from scene import build_scene, scene_name  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 
 TOUCH_MM = 0.0
 """Only touching or overlapping geoms count (MuJoCo also reports near misses)."""
@@ -196,9 +196,10 @@ def main(
             g1, g2 = int(contact.geom1), int(contact.geom2)
             if not {model.geom_bodyid[g1], model.geom_bodyid[g2]} & arm_bodies:
                 continue
-            pair = tuple(
-                sorted((geom_label(model, g1, prefix), geom_label(model, g2, prefix)))
+            first, second = sorted(
+                (geom_label(model, g1, prefix), geom_label(model, g2, prefix))
             )
+            pair = (first, second)
             depth = max(0.0, -contact.dist * 1000)
             episode = open_episodes.get(pair)
             if episode is None or t - episode.end_s > GAP_S:

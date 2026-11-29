@@ -82,9 +82,10 @@ class BoardFinder:
         corners, ids, _, _ = self._detector.detectBoard(gray)
         if ids is None or len(ids) < MINIMUM_CORNERS:
             return None
-        object_points, image_points = self._board.matchImagePoints(corners, ids)
+        # OpenCV's stubs expect a sequence of corner arrays; a ChArUco detector gives one array.
+        object_points, image_points = self._board.matchImagePoints(corners, ids)  # ty: ignore[no-matching-overload]
         return BoardDetection(
-            corner_ids=ids.reshape(-1),
+            corner_ids=np.asarray(ids, dtype=np.int32).reshape(-1),
             object_points=object_points.reshape(-1, 3).astype(np.float32),
             image_points=image_points.reshape(-1, 2).astype(np.float32),
         )

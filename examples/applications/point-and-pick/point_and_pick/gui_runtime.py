@@ -68,13 +68,21 @@ from point_and_pick.skills.demo_actions import (
 )
 from point_and_pick.skills.drop import TrackNDropSide, TrackNDropTop
 from point_and_pick.skills.events import AgentEvent
-from point_and_pick.skills.grasp import TrackNPickSide, TrackNPickTop
-from point_and_pick.skills.handover import PlaceOnHand, TakeFromHand, nearest_item
+from point_and_pick.skills.grasp import HELD_MIN_OPENING, TrackNPickSide, TrackNPickTop
+from point_and_pick.skills.handover import (
+    GestureSession,
+    PlaceOnHand,
+    PromptWrist,
+    SceneObserveFirst,
+    TakeFromHand,
+    nearest_item,
+)
 from point_and_pick.skills.look import LookAt
 from point_and_pick.skills.motion import LocateSkill
 from point_and_pick.skills.router import DEFAULT_ROBOT_TOOLS, SkillRouter
 from point_and_pick.skills.sequence import (
     PickAndDrop,
+    auto_pick,
     execute_direct_intent,
     format_skill_reply,
     parse_direct_intent,
@@ -85,7 +93,6 @@ from point_and_pick.skills.survey import (
     GoObserve,
     ObserveWorkspace,
     RequestLook,
-    SceneObserve,
 )
 from point_and_pick.station_frames import decode_jpeg
 from point_and_pick.workspace import Survey, go_high, go_observe, sweep
@@ -122,6 +129,18 @@ means go_observe(X): the observe pose with only the base turned to X degrees
 A look_request event comes from the scene agent: it names an angle and what to
 look for there; go there with go_observe and say what you see (use locate or
 find_item for a named item). You decide; decline if it is unsafe or unclear.
+A gesture_detected event: gesture is "open_hand", "cupped_hand" or "pointing";
+holding says whether the gripper already holds something; scene_message is the
+scene agent's one line (what the person wants, the item a pointing ray hits);
+pointed_item is set only when the scene camera is calibrated.
+- pointing, gripper empty: pick the item scene_message (or pointed_item) names
+  with the pick skill, keep holding it, and say it is ready for their hand.
+- open hand, gripper empty: give_to_hand with the item the person wants (from
+  scene_message, or what they pointed at last); if nothing fits, say so.
+- pointing while holding something, or anything unclear: say what you would do
+  and ask; don't guess.
+Near a person only give_to_hand / place_on_hand / take_from_hand may move the
+arm; never raw SDK motion toward a hand.
 """
 
 SCENE_AGENT_INSTRUCTIONS = """\
@@ -135,6 +154,13 @@ fixed scene camera and never move the arm yourself. Tools:
 - request_look(angle_deg, reason): ask the wrist agent to go to the observe pose
   turned to that angle and look. It decides and moves.
 Answer in one or two short sentences, naming items and their angles.
+On a gesture event:
+- When gesture is "pointing", the attached `scene` image has a bright ray drawn
+  from the person's index finger along their pointing direction: trace that ray
+  from the fingertip to identify the exact object on the table it hits first.
+- Call scene_observe first, then prompt_wrist once with a one-line message
+  naming what the person wants, the exact pointed item along the ray, and what
+  is near the hand. Never move the arm.
 """
 
 
@@ -609,6 +635,11 @@ class GuiController:
         self.cameras: dict[str, CameraMetrics] = {}
         self._jpegs: dict[str, bytes] = {}
         self._scene_latest_bgr: NDArray[np.uint8] | None = None
+        self._wrist_raw_jpeg: bytes | None = None
+        """The newest wrist frame as the station sent it (no GUI overlay), for
+        the hand watcher."""
+        self._gesture_session = GestureSession()
+        self._scene_prompts: list[str] = []
         self._frame_events: dict[str, asyncio.Event] = {}
         self._stream_viewers: dict[str, int] = {}
         self._viewer_seen_at: dict[str, float] = {}
@@ -621,7 +652,7 @@ class GuiController:
         self._job: asyncio.Task[None] | None = None
         self._idle_breath_task: asyncio.Task[None] | None = None
         self.idle_breath_enabled: bool = False
-        self.gesture_watch_enabled: bool = False
+        self.gesture_watch_enabled: bool = HAND_MODEL.is_file()
         self._gesture_watcher: GestureWatcher | None = None
         self._connect_lock = asyncio.Lock()
 
@@ -975,6 +1006,40 @@ class GuiController:
                 "Note: GEMINI_API_KEY is not set yet. Paste it in Settings or add it to .env before sending a prompt.",
             )
 
+    def _require_scene_bgr(self) -> NDArray[np.uint8]:
+        cam = self.profile.scene_camera if self.profile is not None else "scene"
+        if self._scene_latest_bgr is None:
+            raise RuntimeError(f"No frame received yet from {cam}")
+        return self._scene_latest_bgr
+
+    def _build_scene_agent(
+        self, ctx: ArmContext, profile: ModeProfile
+    ) -> tuple[SkillRouter | None, AgentLoop | None]:
+        if profile.scene_camera is None:
+            return None, None
+        router = SkillRouter(
+            [
+                SceneObserveFirst(
+                    ctx,
+                    self.shared,
+                    self._gesture_session,
+                    latest_scene=self._require_scene_bgr,
+                ),
+                PromptWrist(self._gesture_session, self._scene_prompts.append),
+                RequestLook(self._handle_scene_look_request),
+                ContextRead(self.shared),
+            ],
+            log=lambda msg: self.log("scene", msg),
+        )
+        agent = AgentLoop(
+            router,
+            model=self.agent_model,
+            thinking_level=self.thinking_level,
+            instructions=SCENE_AGENT_INSTRUCTIONS,
+            log=lambda msg: self.log("scene", msg),
+        )
+        return router, agent
+
     async def _rebuild_agents_for_context(
         self,
         station: StationClient,
@@ -988,25 +1053,7 @@ class GuiController:
             return
         self.wrist_router = None
         self.wrist_agent = None
-        if ctx.scene is not None:
-            self.scene_router = SkillRouter(
-                [
-                    SceneObserve(ctx, self.shared),
-                    RequestLook(self._handle_scene_look_request),
-                    ContextRead(self.shared),
-                ],
-                log=lambda msg: self.log("scene", msg),
-            )
-            self.scene_agent = AgentLoop(
-                self.scene_router,
-                model=self.agent_model,
-                thinking_level=self.thinking_level,
-                instructions=SCENE_AGENT_INSTRUCTIONS,
-                log=lambda msg: self.log("scene", msg),
-            )
-        else:
-            self.scene_router = None
-            self.scene_agent = None
+        self.scene_router, self.scene_agent = self._build_scene_agent(ctx, profile)
 
     def _attach_scene_source(self, ctx: ArmContext, profile: ModeProfile) -> None:
         if profile.scene_camera is None:
@@ -1014,13 +1061,7 @@ class GuiController:
         scene_cam = profile.config.scene_camera_calibration(profile.scene_camera)
         if scene_cam is None:
             return
-
-        def latest_scene() -> NDArray[np.uint8]:
-            if self._scene_latest_bgr is None:
-                raise RuntimeError(f"No frame received yet from {profile.scene_camera}")
-            return self._scene_latest_bgr
-
-        ctx.scene = SceneSource(scene_cam, latest_scene)
+        ctx.scene = SceneSource(scene_cam, self._require_scene_bgr)
 
     async def _build_agents(
         self,
@@ -1074,25 +1115,7 @@ class GuiController:
             + context_note,
             log=lambda msg: self.log("agent", msg),
         )
-        if ctx.scene is not None:
-            self.scene_router = SkillRouter(
-                [
-                    SceneObserve(ctx, self.shared),
-                    RequestLook(self._handle_scene_look_request),
-                    ContextRead(self.shared),
-                ],
-                log=lambda msg: self.log("scene", msg),
-            )
-            self.scene_agent = AgentLoop(
-                self.scene_router,
-                model=self.agent_model,
-                thinking_level=self.thinking_level,
-                instructions=SCENE_AGENT_INSTRUCTIONS,
-                log=lambda msg: self.log("scene", msg),
-            )
-        else:
-            self.scene_router = None
-            self.scene_agent = None
+        self.scene_router, self.scene_agent = self._build_scene_agent(ctx, profile)
 
     def _handle_scene_look_request(self, angle_deg: float, reason: str) -> None:
         self.log("scene", f"Requested wrist look at {angle_deg:+.0f}° ({reason})")
@@ -1194,6 +1217,7 @@ class GuiController:
 
             _update_camera_timing(metrics, snapshot.captured_at_unix_ns, now)
             metrics.last_captured_ns = snapshot.captured_at_unix_ns
+            self._wrist_raw_jpeg = snapshot.jpeg
             lens = ctx.calibration.intrinsics
             dims = _jpeg_dimensions(snapshot.jpeg)
             if not needs_overlay and dims == (lens.image_width, lens.image_height):
@@ -1257,6 +1281,20 @@ class GuiController:
                 if is_scene:
                     self._scene_latest_bgr = image
                 jpeg = snapshot.jpeg
+
+            if is_scene and self.gesture_watch_enabled:
+                watcher = self._ensure_gesture_watcher()
+                if watcher is not None:
+                    can_trigger = self._can_trigger_gesture()
+                    await watcher.feed_scene(image, allow_trigger=can_trigger)
+                    if can_trigger:
+                        ev = watcher.poll()
+                        if ev is not None:
+                            self._dispatch_gesture_event(ev)
+                    ray_overlay = watcher.annotate_scene(image, now)
+                    if ray_overlay is not None:
+                        jpeg = encode_jpeg(ray_overlay)
+
             metrics.height, metrics.width = image.shape[:2]
             metrics.error = None
             metrics.seq += 1
@@ -1335,6 +1373,7 @@ class GuiController:
         )
         self._frame_events.setdefault(scene_cam, asyncio.Event())
         self._attach_scene_source(ctx, updated)
+        self._reset_gesture_watcher()
         if self.arm is not None:
             await self._rebuild_agents_for_context(
                 station, self._lease, self.arm, ctx, updated
@@ -1414,6 +1453,21 @@ class GuiController:
         if can_idle and self.gesture_watch_enabled:
             await self._poll_gesture_watch()
 
+    def _can_trigger_gesture(self) -> bool:
+        is_busy = self._job is not None and not self._job.done()
+        return (
+            self.phase == "connected"
+            and self.lease_held
+            and not self.halted
+            and not is_busy
+            and self.telemetry.get("mode") == str(ArmMode.holding)
+        )
+
+    def _reset_gesture_watcher(self) -> None:
+        if self._gesture_watcher is not None:
+            self._gesture_watcher.close()
+            self._gesture_watcher = None
+
     def _ensure_gesture_watcher(self) -> GestureWatcher | None:
         if self._gesture_watcher is not None:
             return self._gesture_watcher
@@ -1428,11 +1482,15 @@ class GuiController:
             return None
         scene_cam = (
             self.ctx.scene.camera
-            if self.ctx is not None and self.ctx.scene is not None
+            if self.ctx is not None
+            and self.ctx.scene is not None
+            and not self.ctx.phone_search_locked
             else None
         )
         self._gesture_watcher = GestureWatcher(
-            wrist_camera=self.profile.wrist_camera, scene=scene_cam
+            wrist_camera=self.profile.wrist_camera,
+            scene=scene_cam,
+            scene_camera_name=self.profile.scene_camera,
         )
         return self._gesture_watcher
 
@@ -1441,44 +1499,133 @@ class GuiController:
         profile = self.profile
         if watcher is None or profile is None:
             return
-        wrist_jpeg = self._jpegs.get(profile.wrist_camera)
+        # The station's frame, not the GUI's annotated copy (boxes and the
+        # reticle drawn on it can confuse hand detection).
+        wrist_jpeg = self._wrist_raw_jpeg
         if wrist_jpeg is not None:
             await watcher.feed_wrist(decode_jpeg(wrist_jpeg))
-        if self._scene_latest_bgr is not None:
+        if profile.scene_camera is None and self._scene_latest_bgr is not None:
             await watcher.feed_scene(self._scene_latest_bgr)
         ev = watcher.poll()
         if ev is not None:
             self._dispatch_gesture_event(ev)
 
     def _dispatch_gesture_event(self, ev: GestureEvent) -> None:
-        opening = _as_float(self.telemetry.get("gripper_opening"), 0.0)
+        if ev.annotated_jpeg is not None:
+            self._jpegs[ev.camera] = ev.annotated_jpeg
         self.log("vision", f"Gesture detected on {ev.camera}: {ev.kind}")
-        if ev.kind == "open_hand" and opening >= 0.04:
-            self._start_job(
-                "Gesture: place on hand",
-                self._run_direct_handover("place"),
-            )
-            return
-        if ev.kind == "cupped_hand" and opening < 0.04:
-            self._start_job(
-                "Gesture: take from hand",
-                self._run_direct_handover("take"),
-            )
-            return
-        if ev.kind == "pointing" and ev.pointed_table_m is not None:
-            label = nearest_item(self.shared, ev.pointed_table_m)
-            if label is not None:
-                self.log("vision", f"Pointing ray matched workspace item {label!r}.")
-                self._start_job(
-                    f"Pointed at {label}",
-                    self._run_direct_point(label),
-                )
-                return
-        agent_ev = AgentEvent("gesture_detected", ev.summary())
-        self._start_job(
-            f"Gesture ({ev.kind})",
-            self._run_wrist_event(agent_ev, start_observe=True),
+        self._start_job(f"Gesture ({ev.kind})", self._run_gesture(ev))
+
+    async def _run_gesture(self, ev: GestureEvent) -> None:
+        """User design: the scene agent looks first (scene_observe) and prompts
+        the wrist side; the wrist side checks whether the arm holds something:
+          holding + a hand out      -> place_on_hand
+          empty + cupped hand       -> take_from_hand
+          empty + pointing at X     -> pick X and hold it (placed when a hand
+                                       is held out next)
+          anything else (an empty open hand, pointing while holding, an
+          unknown item)             -> the wrist agent decides, with the
+                                       scene agent's message.
+        Ends at the observe pose (the watcher re-arms when the job ends)."""
+        assert self.ctx is not None
+        assert self.wrist_router is not None
+        assert self.station is not None
+        assert self.arm is not None
+        await self._ensure_powered()
+        state = await self.station.arm(self.arm).state()
+        opening = state.gripper_opening
+        holding = opening is not None and opening >= HELD_MIN_OPENING
+        pointed = (
+            nearest_item(self.shared, ev.pointed_table_m)
+            if ev.pointed_table_m is not None
+            else None
         )
+        data: dict[str, object] = {
+            **ev.summary(),
+            "holding": holding,
+            "gripper_opening": None if opening is None else round(opening, 3),
+            "pointed_item": pointed,
+        }
+        message = await self._scene_first(data, ev)
+        if message is not None:
+            data["scene_message"] = message
+        try:
+            if holding and ev.kind in ("open_hand", "cupped_hand"):
+                await self._run_direct_handover("place")
+            elif not holding and ev.kind == "cupped_hand":
+                await self._run_direct_handover("take")
+            elif not holding and ev.kind == "pointing" and pointed is not None:
+                await self._run_pointed_pick(pointed)
+            else:
+                await self._run_wrist_event(
+                    AgentEvent("gesture_detected", data), start_observe=True
+                )
+        finally:
+            if not self.halted:
+                async with self.wrist_router.motion_lock():
+                    moved = await go_high(self.ctx, keep_turn=True)
+                if moved is not None:
+                    self.log("motion", f"Observe pose skipped: {moved.text}")
+
+    async def _scene_first(
+        self, data: dict[str, object], ev: GestureEvent | None = None
+    ) -> str | None:
+        """The scene agent's turn on a gesture: scene_observe, then prompt_wrist
+        (which refuses until it has looked). Its last message, or None."""
+        if self.scene_agent is None:
+            self.log("scene", "No scene agent (no scene camera): wrist side only.")
+            return None
+        self._gesture_session.observed = False
+        self._scene_prompts.clear()
+        images: dict[str, bytes] = {}
+        scene_jpeg = (
+            ev.annotated_jpeg
+            if ev is not None and ev.annotated_jpeg is not None
+            else (
+                self._jpegs.get(self.profile.scene_camera)
+                if self.profile is not None and self.profile.scene_camera is not None
+                else None
+            )
+        )
+        if scene_jpeg is not None:
+            images["scene"] = scene_jpeg
+        try:
+            reply = await self.scene_agent.handle(
+                AgentEvent("gesture", data, images=images)
+            )
+        except Exception as error:
+            self.log(
+                "scene",
+                f"Scene agent failed ({type(error).__name__}: {error}); going on.",
+            )
+            return None
+        if not self._scene_prompts:
+            self.log(
+                "scene",
+                f"The scene agent didn't prompt the wrist side ({reply}); going on.",
+            )
+            return None
+        message = self._scene_prompts[-1]
+        self.log("scene", f"To the wrist side: {message}")
+        return message
+
+    async def _run_pointed_pick(self, label: str) -> None:
+        """Pointing at an item with the gripper empty: pick it and hold it."""
+        assert self.ctx is not None
+        assert self.wrist_router is not None
+        self.log(
+            "vision", f"Pointing ray matched workspace item {label!r}: picking it."
+        )
+        async with self.wrist_router.motion_lock():
+            res = await auto_pick(self.ctx, label)
+        self.log(
+            "agent" if not res.is_error else "error",
+            format_skill_reply("track_n_pick_top", res),
+        )
+        if res.halt:
+            self.halted = True
+            self.halt_reason = res.text
+        self._emit_state()
 
     async def _disconnect_unlocked(self, *, stop_managed: bool) -> None:
         await self._stop_idle_breath()
@@ -1706,6 +1853,7 @@ class GuiController:
             return {"ok": False, "error": "Not connected."}
         locked = bool(payload.get("locked", True))
         self.ctx.phone_search_locked = locked
+        self._reset_gesture_watcher()
         if self.profile is not None and self.profile.config_path.exists():
             self.profile.config.phone_search_locked = locked
             self.profile.config.save()

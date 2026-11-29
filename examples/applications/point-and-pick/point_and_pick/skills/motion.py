@@ -14,6 +14,7 @@ skill says so in its result rather than pretending.
 
 import json
 import time
+from typing import Any, cast
 
 import numpy as np
 from pydantic import Field
@@ -158,7 +159,7 @@ class OverviewNTurn(Skill[OverviewInput]):
         failed = await ctx.clear_of_table()
         if failed is not None:
             return failed
-        for step in plan.payload["steps"]:  # type: ignore[union-attr]
+        for step in cast(list[dict[str, Any]], plan.payload["steps"]):
             failed = await ctx.travel(step["joints"])
             if failed is not None:
                 return SkillResult(
@@ -180,7 +181,12 @@ class OverviewNTurn(Skill[OverviewInput]):
                 )
         frame = await ctx.wrist_frame()
         return SkillResult(
-            {"found": False, "turned_deg": plan.payload["steps"][-1]["turn_deg"]},  # type: ignore[index]
+            {
+                "found": False,
+                "turned_deg": cast(list[dict[str, Any]], plan.payload["steps"])[-1][
+                    "turn_deg"
+                ],
+            },
             cameras={"wrist": frame.jpeg},
         )
 
@@ -296,7 +302,7 @@ class TrackNPick(Skill[TrackNPickInput]):
         failed = await ctx.clear_of_table()
         if failed is not None:
             return failed
-        failed = await ctx.travel(plan.payload["hover_joints"])  # type: ignore[arg-type]
+        failed = await ctx.travel(cast(list[float], plan.payload["hover_joints"]))
         if failed is not None:
             return SkillResult(
                 {**failed.data, "stage_reached": "planned"},

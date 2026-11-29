@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 import cv2
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 type Matrix3 = NDArray[np.float64]
 type Matrix4 = NDArray[np.float64]
@@ -27,12 +27,12 @@ def rotation_from_quaternion_xyzw(quaternion: Sequence[float]) -> Matrix3:
     )
 
 
-def rotation_from_rodrigues(rotation_vector: NDArray[np.float64]) -> Matrix3:
+def rotation_from_rodrigues(rotation_vector: ArrayLike) -> Matrix3:
     rotation, _ = cv2.Rodrigues(np.asarray(rotation_vector, dtype=np.float64))
-    return rotation
+    return np.asarray(rotation, dtype=np.float64)
 
 
-def make_transform(rotation: Matrix3, translation: Sequence[float]) -> Matrix4:
+def make_transform(rotation: ArrayLike, translation: ArrayLike) -> Matrix4:
     transform = np.eye(4)
     transform[:3, :3] = rotation
     transform[:3, 3] = np.asarray(translation, dtype=np.float64).reshape(3)
@@ -45,7 +45,7 @@ def invert(transform: Matrix4) -> Matrix4:
     return make_transform(rotation.T, -rotation.T @ translation)
 
 
-def transform_point(transform: Matrix4, point: Sequence[float]) -> NDArray[np.float64]:
+def transform_point(transform: Matrix4, point: ArrayLike) -> NDArray[np.float64]:
     return transform[:3, :3] @ np.asarray(point, dtype=np.float64) + transform[:3, 3]
 
 

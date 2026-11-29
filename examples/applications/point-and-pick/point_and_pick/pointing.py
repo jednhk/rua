@@ -10,6 +10,7 @@ Expect a few centimetres of error per 30 cm of reach: MediaPipe's metric hand is
 an average hand, and people don't point exactly along their finger.
 """
 
+import itertools
 from dataclasses import dataclass
 
 import cv2
@@ -168,3 +169,84 @@ def table_point(ray: Ray, table_height_m: float = 0.0) -> NDArray[np.float64] | 
     if distance <= 0 or distance > MAX_REACH_M:
         return None
     return ray.origin + distance * ray.direction
+
+
+def pointing_ray_2d(
+    hand: Hand,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """Return `(fingertip_px, unit_direction_px)` along the 2D index finger.
+
+    In any pinhole image a straight 3D ray projects to a straight 2D line, so
+    fitting the index finger's 4 joints (MCP -> PIP -> DIP -> TIP) in pixel
+    space works even on an uncalibrated phone scene camera.
+    """
+    finger_px = hand.landmarks_px[list(INDEX)].astype(np.float64)
+    span = finger_px[-1] - finger_px[0]
+    if float(np.linalg.norm(span)) < 4.0:
+        return None
+    center = finger_px.mean(axis=0)
+    _, _, axes = np.linalg.svd(finger_px - center)
+    direction = axes[0]
+    if float(direction @ span) < 0.0:
+        direction = -direction
+    norm = float(np.linalg.norm(direction))
+    if norm < 1e-6:
+        return None
+    return finger_px[-1].copy(), (direction / norm).astype(np.float64)
+
+
+def draw_index_ray(
+    image_bgr: NDArray[np.uint8],
+    hand: Hand,
+    *,
+    locked: bool = False,
+    progress: float = 0.0,
+) -> NDArray[np.uint8]:
+    """Return a copy of `image_bgr` with a ray shooting from the index fingertip."""
+    canvas = image_bgr.copy()
+    height, width = canvas.shape[:2]
+    ray_2d = pointing_ray_2d(hand)
+    color = (80, 255, 110) if locked else (0, 225, 255)
+    outline = (15, 15, 15)
+
+    # Highlight the index finger chain (MCP -> PIP -> DIP -> TIP) so the ray's
+    # origin on the hand is unmistakable to both operator and vision model.
+    idx_pts = [
+        (round(float(hand.landmarks_px[i, 0])), round(float(hand.landmarks_px[i, 1])))
+        for i in INDEX
+    ]
+    for a, b in itertools.pairwise(idx_pts):
+        cv2.line(canvas, a, b, outline, 5, cv2.LINE_AA)
+        cv2.line(canvas, a, b, (255, 200, 60), 2, cv2.LINE_AA)
+
+    if ray_2d is None:
+        return canvas
+
+    tip, direction = ray_2d
+    reach = 2.0 * float(np.hypot(width, height))
+    far = tip + reach * direction
+    p0 = (round(float(tip[0])), round(float(tip[1])))
+    p1 = (round(float(far[0])), round(float(far[1])))
+    visible, c0, c1 = cv2.clipLine((0, 0, width, height), p0, p1)
+    if visible:
+        cv2.line(canvas, c0, c1, outline, 6, cv2.LINE_AA)
+        cv2.line(canvas, c0, c1, color, 3, cv2.LINE_AA)
+
+    cv2.circle(canvas, p0, 7, outline, -1, cv2.LINE_AA)
+    cv2.circle(canvas, p0, 5, color, -1, cv2.LINE_AA)
+    clamped = min(1.0, max(0.0, progress))
+    if locked:
+        cv2.circle(canvas, p0, 14, color, 2, cv2.LINE_AA)
+    elif clamped > 0.02:
+        cv2.ellipse(
+            canvas,
+            p0,
+            (14, 14),
+            -90.0,
+            0.0,
+            360.0 * clamped,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+    return canvas

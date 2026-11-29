@@ -128,19 +128,98 @@ class SteadyLineLock:
         if ray is None:
             self._since = self._ray = None
             return None
-        if self._ray is None or not self._same_line(ray, self._ray):
+        if (
+            self._ray is None
+            or self._since is None
+            or not self._same_line(ray, self._ray)
+        ):
             self._since, self._ray = captured, ray
         return ray if captured - self._since >= self.steady_seconds else None
 
     def held_seconds(self, now: float) -> float:
         return 0.0 if self._since is None else max(0.0, now - self._since)
 
+    def progress(self, now: float) -> float:
+        return min(1.0, self.held_seconds(now) / max(self.steady_seconds, 1e-6))
+
     def reset(self) -> None:
         self._since = self._ray = self._last_frame = None
 
     def _same_line(self, a: Ray, b: Ray) -> bool:
         angle = np.degrees(np.arccos(np.clip(a.direction @ b.direction, -1.0, 1.0)))
-        return (
+        return bool(
             np.linalg.norm(a.origin - b.origin) <= self.origin_limit_m
+            and angle <= self.angle_limit_deg
+        )
+
+
+PIXEL_ORIGIN_LIMIT_FRAC = 0.045
+PIXEL_ANGLE_LIMIT_DEG = 5.0
+
+
+@dataclass
+class SteadyPixelRayLock:
+    """Accept a 2D pixel pointing ray once held steady for `steady_seconds`.
+
+    Used when the scene camera is uncalibrated (or locked against 3D lookup) so
+    pointing still locks reliably in 2D image space.
+    """
+
+    steady_seconds: float = STEADY_SECONDS
+    max_frame_gap_s: float = MAX_FRAME_GAP_SECONDS
+    origin_limit_frac: float = PIXEL_ORIGIN_LIMIT_FRAC
+    angle_limit_deg: float = PIXEL_ANGLE_LIMIT_DEG
+    _since: float | None = None
+    _origin: np.ndarray | None = None
+    _direction: np.ndarray | None = None
+    _last_frame: float | None = None
+
+    def update(
+        self,
+        ray_2d: tuple[np.ndarray, np.ndarray] | None,
+        image_diag_px: float,
+        captured: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        if (
+            self._last_frame is not None
+            and captured - self._last_frame > self.max_frame_gap_s
+        ):
+            self.reset()
+        self._last_frame = captured
+        if ray_2d is None:
+            self._since = self._origin = self._direction = None
+            return None
+        origin, direction = ray_2d
+        if (
+            self._origin is None
+            or self._direction is None
+            or self._since is None
+            or not self._same_ray(origin, direction, image_diag_px)
+        ):
+            self._since = captured
+            self._origin = origin.copy()
+            self._direction = direction.copy()
+        return ray_2d if captured - self._since >= self.steady_seconds else None
+
+    def held_seconds(self, now: float) -> float:
+        return 0.0 if self._since is None else max(0.0, now - self._since)
+
+    def progress(self, now: float) -> float:
+        return min(1.0, self.held_seconds(now) / max(self.steady_seconds, 1e-6))
+
+    def reset(self) -> None:
+        self._since = self._origin = self._direction = self._last_frame = None
+
+    def _same_ray(
+        self, origin: np.ndarray, direction: np.ndarray, image_diag_px: float
+    ) -> bool:
+        assert self._origin is not None
+        assert self._direction is not None
+        max_px = max(8.0, self.origin_limit_frac * image_diag_px)
+        angle = float(
+            np.degrees(np.arccos(np.clip(direction @ self._direction, -1.0, 1.0)))
+        )
+        return (
+            float(np.linalg.norm(origin - self._origin)) <= max_px
             and angle <= self.angle_limit_deg
         )

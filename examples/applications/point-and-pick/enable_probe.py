@@ -17,13 +17,20 @@ from hebbian_rua import StationClient
 NAMES = ["pan", "lift", "elbow", "flex", "roll"]
 
 
-def read():
+def read() -> tuple[list | None, list | None, str, float | None]:
     arm = json.load(urllib.request.urlopen("http://127.0.0.1:8792/state"))["arms"][0]
-    return arm.get("measured_joints"), arm.get("measured_joint_efforts"), arm["mode"], arm.get("gripper_opening")
+    return (
+        arm.get("measured_joints"),
+        arm.get("measured_joint_efforts"),
+        arm["mode"],
+        arm.get("gripper_opening"),
+    )
 
 
 async def main() -> None:
     base, _, mode, grip = read()
+    if base is None:
+        raise SystemExit("the station reports no joint readings")
     print("before", mode, [round(math.degrees(x), 2) for x in base], "gripper", grip)
     samples = []
     done = False
@@ -45,10 +52,16 @@ async def main() -> None:
     for k, name in enumerate(NAMES):
         deviation = max(abs(s[1][k] - base[k]) for s in samples if s[1])
         print(f"{name:6} max deviation {math.degrees(deviation):6.2f} deg")
-    print("gripper opening range", min(s[4] or 0 for s in samples), max(s[4] or 0 for s in samples))
+    print(
+        "gripper opening range",
+        min(s[4] or 0 for s in samples),
+        max(s[4] or 0 for s in samples),
+    )
     for t, joints, efforts, m, g in samples[:: max(1, len(samples) // 15)]:
-        print(f"{t - samples[0][0]:5.2f}s {m:9} {[round(math.degrees(x), 1) for x in joints]} "
-              f"eff {[round(x, 2) for x in (efforts or [])]} grip {g}")
+        print(
+            f"{t - samples[0][0]:5.2f}s {m:9} {[round(math.degrees(x), 1) for x in joints]} "
+            f"eff {[round(x, 2) for x in (efforts or [])]} grip {g}"
+        )
 
 
 asyncio.run(main())

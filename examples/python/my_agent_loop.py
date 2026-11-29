@@ -37,7 +37,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import numpy as np
-import sounddevice as sd
+import sounddevice as sd  # ty: ignore[import-not-found] - optional, for voice input; not in examples/python
 from agent_quickstart import (
     AgentRobotTools,  # SDK robot tools + update_plan, update_notes and finish
     must_stop_after_tools,  # True when an outcome is uncertain and a human should look

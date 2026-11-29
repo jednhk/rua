@@ -28,10 +28,10 @@ FIXTURE = HERE.parents[2] / "mujoco_sim"
 sys.path.insert(0, str(FIXTURE))
 sys.path.insert(0, str(HERE))
 
-from arm_config import load_station_arms  # noqa: E402
-from mujoco_runtime import mujoco  # noqa: E402
+from arm_config import load_station_arms  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
+from mujoco_runtime import mujoco  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 from run_sim import SCENE_CAMERA, settings_for  # noqa: E402
-from scene import (  # noqa: E402
+from scene import (  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
     FRAME_HEIGHT,
     FRAME_WIDTH,
     WRIST_CAMERA_NAME,

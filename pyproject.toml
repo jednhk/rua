@@ -136,6 +136,9 @@ possibly-unresolved-reference = "error"
 [tool.ty.src]
 exclude = [
     "hebbian_rua/client/contract/station_api.py",
+    # Checked on its own against the examples' environment (its ty.toml):
+    # cd examples/applications/point-and-pick && uv run --no-sync ty check
+    "examples/applications/point-and-pick",
 ]
 
 [tool.ty.environment]

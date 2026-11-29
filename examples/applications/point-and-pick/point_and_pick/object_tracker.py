@@ -74,7 +74,7 @@ def colour_signature(crop: NDArray[np.uint8]) -> NDArray[np.float32]:
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     histogram = cv2.calcHist([hsv], [0, 1], None, [30, 32], [0, 180, 0, 256])
     cv2.normalize(histogram, histogram)
-    return histogram
+    return np.asarray(histogram, dtype=np.float32)
 
 
 def similarity(a: NDArray[np.float32], b: NDArray[np.float32]) -> float:
@@ -334,12 +334,14 @@ class BoxTracker:
         )
 
     def _restart(self, image: NDArray[np.uint8], box: Box) -> None:
+        # The ViT and CSRT trackers exist at runtime (opencv-contrib) but not in
+        # OpenCV's type stubs.
         if self.kind == "vit":
-            params = cv2.TrackerVit_Params()
+            params = getattr(cv2, "TrackerVit_Params")()  # noqa: B009
             params.net = str(self._model)
-            self._tracker = cv2.TrackerVit_create(params)
+            self._tracker = getattr(cv2, "TrackerVit_create")(params)  # noqa: B009
         else:
-            self._tracker = cv2.TrackerCSRT_create()
+            self._tracker = getattr(cv2, "TrackerCSRT_create")()  # noqa: B009
         x1, y1, x2, y2 = box
         self._tracker.init(image, (x1, y1, x2 - x1, y2 - y1))
         self._bad_frames = 0

@@ -279,7 +279,7 @@ class GuiServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["state"]["phase"], "disconnected")
         self.assertIn("hardware", data["state"])
         self.assertFalse(data["state"]["idle_breath_enabled"])
-        self.assertFalse(data["state"]["gesture_watch_enabled"])
+        self.assertIsInstance(data["state"]["gesture_watch_enabled"], bool)
 
         status, _, body = await self._http(
             "POST",
@@ -289,6 +289,14 @@ class GuiServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(body)["ok"])
         self.assertTrue(self.controller.idle_breath_enabled)
+
+        status, _, body = await self._http(
+            "POST",
+            "/api/action",
+            {"action": "set_gesture_watch", "enabled": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(self.controller.gesture_watch_enabled)
 
         status, _, body = await self._http(
             "POST",

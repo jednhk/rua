@@ -27,13 +27,16 @@ from numpy.typing import NDArray
 
 from point_and_pick.hand_detector import PALM_LANDMARKS, Hand, HandDetector
 from point_and_pick.hand_state import HandPose, HandSteadiness, classify_pose
+from point_and_pick.object_finder import encode_jpeg
 from point_and_pick.pointing import (
     PointingClassifier,
+    draw_index_ray,
     hand_pose_in_camera,
     pointing_ray,
+    pointing_ray_2d,
     table_point,
 )
-from point_and_pick.pointing_lock import SteadyLineLock
+from point_and_pick.pointing_lock import SteadyLineLock, SteadyPixelRayLock
 from point_and_pick.scene_camera import FIXED_POSE, SceneCamera
 from point_and_pick.station_frames import PosedFrame
 from point_and_pick.wrist_camera import WristCameraCalibration
@@ -45,6 +48,8 @@ COOLDOWN_S = 8.0
 """After a hand-over job, wait this long before watching again."""
 WATCH_EVERY_S = 0.15
 """Run the detectors at most this often (about 6-7 Hz)."""
+SCENE_RAY_FRESH_S = 0.6
+"""Keep drawing the latest index-finger ray between detector ticks."""
 
 GestureKind = Literal["open_hand", "cupped_hand", "pointing"]
 
@@ -58,6 +63,8 @@ class GestureEvent:
     """The palm's centre in the robot frame (from the wrist camera), if known."""
     pointed_table_m: NDArray[np.float64] | None = None
     """Where the pointing line meets the table (from the scene camera)."""
+    annotated_jpeg: bytes | None = None
+    """Triggered frame with the index-finger pointing ray drawn on it."""
 
     def summary(self) -> dict[str, object]:
         out: dict[str, object] = {"gesture": self.kind, "camera": self.camera}
@@ -101,27 +108,41 @@ class GestureWatcher:
 
     wrist_camera: str
     scene: SceneCamera | None = None
+    scene_camera_name: str | None = None
     armed: bool = True
     _wrist_detector: HandDetector | None = None
     _scene_detector: HandDetector | None = None
     _steady: HandSteadiness = field(default_factory=lambda: HandSteadiness(HOLD_S))
     _pointing: PointingClassifier = field(default_factory=PointingClassifier)
     _line: SteadyLineLock = field(default_factory=lambda: SteadyLineLock(POINT_HOLD_S))
+    _pixel_line: SteadyPixelRayLock = field(
+        default_factory=lambda: SteadyPixelRayLock(POINT_HOLD_S)
+    )
     _last_run: dict[str, float] = field(default_factory=dict)
     _pending: GestureEvent | None = None
     _quiet_until: float = 0.0
     last_wrist_pose: HandPose | None = None
     """For the GUI overlay: what the wrist camera last classified."""
+    last_scene_hand: Hand | None = None
+    last_scene_pointing: bool = False
+    last_scene_progress: float = 0.0
+    last_scene_locked: bool = False
+    last_scene_seen_s: float = 0.0
 
     def __post_init__(self) -> None:
+        if self.scene_camera_name is None and self.scene is not None:
+            self.scene_camera_name = self.scene.name
         self._wrist_detector = HandDetector()
-        if self.scene is not None:
+        if self.scene is not None or self.scene_camera_name is not None:
             self._scene_detector = HandDetector()
 
     def rearm(self, quiet_s: float = COOLDOWN_S) -> None:
         self._steady.reset()
         self._line.reset()
+        self._pixel_line.reset()
         self._pending = None
+        self.last_scene_locked = False
+        self.last_scene_progress = 0.0
         self._quiet_until = time.time() + quiet_s
         self.armed = True
 
@@ -138,6 +159,12 @@ class GestureWatcher:
         if now - self._last_run.get(camera, 0.0) < WATCH_EVERY_S:
             return False
         self._last_run[camera] = now
+        return True
+
+    def _scene_due(self, now: float) -> bool:
+        if now - self._last_run.get("scene", 0.0) < WATCH_EVERY_S:
+            return False
+        self._last_run["scene"] = now
         return True
 
     async def feed_wrist(self, image_bgr: NDArray[np.uint8]) -> None:
@@ -158,25 +185,93 @@ class GestureWatcher:
         # the hand-over starts (this frame isn't paired with the arm's pose).
         self._pending = GestureEvent(kind, self.wrist_camera, time.time())
 
-    async def feed_scene(self, image_bgr: NDArray[np.uint8]) -> None:
-        """A scene frame: pointing only."""
-        if self.scene is None or self._scene_detector is None or not self._due("scene"):
+    async def feed_scene(
+        self, image_bgr: NDArray[np.uint8], *, allow_trigger: bool = True
+    ) -> None:
+        """A scene frame: updates live pointing-ray overlay and locks steady points."""
+        if self._scene_detector is None:
+            return
+        now = time.time()
+        if not self._scene_due(now):
             return
         detector = self._scene_detector
-        now = time.time()
         hand = await asyncio.to_thread(detector.find, image_bgr, now)
         pointing, _ = self._pointing.update(hand)
-        ray = None
-        if pointing and hand is not None:
+        self.last_scene_pointing = pointing
+        self.last_scene_hand = hand if pointing else None
+        self.last_scene_seen_s = now
+
+        can_lock = (
+            allow_trigger
+            and self.armed
+            and now >= self._quiet_until
+            and self._pending is None
+        )
+        if not can_lock or not pointing or hand is None:
+            self._line.reset()
+            self._pixel_line.reset()
+            self.last_scene_progress = 0.0
+            if not pointing:
+                self.last_scene_locked = False
+            return
+
+        cam_name = (
+            self.scene.name
+            if self.scene is not None
+            else (self.scene_camera_name or "scene")
+        )
+        if self.scene is not None:
             calibration = self.scene.calibration
             ray = pointing_ray(
                 hand, calibration.intrinsics, calibration.world_from_camera(FIXED_POSE)
             )
-        steady = self._line.update(ray, now)
-        if steady is None:
+            steady = self._line.update(ray, now)
+            self.last_scene_progress = self._line.progress(now)
+            if steady is None:
+                return
+            self.last_scene_locked = True
+            ray_img = draw_index_ray(image_bgr, hand, locked=True, progress=1.0)
+            self._pending = GestureEvent(
+                "pointing",
+                cam_name,
+                now,
+                pointed_table_m=table_point(steady),
+                annotated_jpeg=encode_jpeg(ray_img),
+            )
             return
+
+        ray_2d = pointing_ray_2d(hand)
+        diag = float(np.hypot(*image_bgr.shape[:2]))
+        steady_2d = self._pixel_line.update(ray_2d, diag, now)
+        self.last_scene_progress = self._pixel_line.progress(now)
+        if steady_2d is None:
+            return
+        self.last_scene_locked = True
+        ray_img = draw_index_ray(image_bgr, hand, locked=True, progress=1.0)
         self._pending = GestureEvent(
-            "pointing", self.scene.name, now, pointed_table_m=table_point(steady)
+            "pointing",
+            cam_name,
+            now,
+            pointed_table_m=None,
+            annotated_jpeg=encode_jpeg(ray_img),
+        )
+
+    def annotate_scene(
+        self, image_bgr: NDArray[np.uint8], now: float | None = None
+    ) -> NDArray[np.uint8] | None:
+        """Return `image_bgr` with the index-finger ray drawn when actively pointing."""
+        t = time.time() if now is None else now
+        if (
+            not self.last_scene_pointing
+            or self.last_scene_hand is None
+            or (t - self.last_scene_seen_s) > SCENE_RAY_FRESH_S
+        ):
+            return None
+        return draw_index_ray(
+            image_bgr,
+            self.last_scene_hand,
+            locked=self.last_scene_locked,
+            progress=self.last_scene_progress,
         )
 
     def close(self) -> None:

@@ -50,7 +50,7 @@ Preview a pose before moving to it. Move in small steps near objects; speeds
 are capped at about 28 deg/s. The gripper opening runs 0 (closed) to 1 (open);
 stopping short can mean contact, not a grasp. Check each outcome (completed,
 limited, stopped short) before the next action. Never move the tool toward a
-person unless the task is to hand something over. If the task can't be done
+person or a hand, whatever the task. If the task can't be done
 safely, leave the arm still and call finish with the reason. Call finish alone
 when done, with one sentence on the outcome.
 """
@@ -174,7 +174,6 @@ async def run_sdk_fallback(
     robot = FallbackRobotTools(station, lease, arm, cameras).map_tools(
         filter_sequence_actions(lambda action: action != "joints")
     )
-    robot = cast(FallbackRobotTools, robot)
     adapter = GeminiInteractionRobotTools(robot)
     instructions = INSTRUCTIONS + "\nRobot context: " + str(await robot.context())
     prompt = f"Task: {task}\nThe skill failed: {failure}"

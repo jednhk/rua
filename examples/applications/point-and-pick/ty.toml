@@ -1,0 +1,16 @@
+# Type-check Point and Pick against the examples' environment (OpenCV, MediaPipe,
+# the OpenAI and Gemini SDKs live there, not in the repo root's), so from this
+# folder a plain `uv run --no-sync ty check` works. Rules match the repo root's
+# [tool.ty.rules] in pyproject.toml.
+
+[environment]
+python = "../../python/.venv"
+extra-paths = ["../../../typings"]
+
+[rules]
+division-by-zero = "error"
+deprecated = "error"
+unused-ignore-comment = "error"
+invalid-ignore-comment = "error"
+ignore-comment-unknown-rule = "error"
+possibly-unresolved-reference = "error"

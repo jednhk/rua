@@ -1,6 +1,7 @@
 """The SDK fallback's own guards: speeds capped (R3), halts stop it (R2)."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 from point_and_pick.sdk_fallback import (
     MAX_SPEED_DEG_S,
@@ -8,7 +9,11 @@ from point_and_pick.sdk_fallback import (
     cap_speeds,
     must_stop,
 )
+from point_and_pick.skills.arm import ArmContext
+from point_and_pick.skills.router import SkillRouter
 from point_and_pick.skills.sequence import DirectIntent, describe_intent
+
+from hebbian_rua import RobotToolResult
 
 
 def test_action_sequence_steps_are_capped_and_filled_in() -> None:
@@ -39,9 +44,13 @@ def test_slow_speeds_and_other_tools_are_left_alone() -> None:
 
 def test_a_halt_or_interruption_stops_the_fallback() -> None:
     ok = SimpleNamespace(halt=False, interrupted=False)
-    assert not must_stop([ok])  # type: ignore[list-item]
-    assert must_stop([ok, SimpleNamespace(halt=True, interrupted=False)])  # type: ignore[list-item]
-    assert must_stop([SimpleNamespace(halt=False, interrupted=True)])  # type: ignore[list-item]
+    assert not must_stop(cast(list[RobotToolResult], [ok]))
+    assert must_stop(
+        cast(list[RobotToolResult], [ok, SimpleNamespace(halt=True, interrupted=False)])
+    )
+    assert must_stop(
+        cast(list[RobotToolResult], [SimpleNamespace(halt=False, interrupted=True)])
+    )
 
 
 def test_describe_intent() -> None:
@@ -76,8 +85,10 @@ def test_fast_path_failure_goes_to_the_fallback_once(monkeypatch) -> None:  # no
     router = SimpleNamespace(motion_lock=contextlib.asynccontextmanager(_nothing))
     reply, result = asyncio.run(
         sequence.execute_direct_intent(
-            ctx, router, DirectIntent("pick", pick_label="tin")
-        )  # type: ignore[arg-type]
+            cast(ArmContext, ctx),
+            cast(SkillRouter, router),
+            DirectIntent("pick", pick_label="tin"),
+        )
     )
     assert calls == ["Pick up the tin and lift it."]
     assert result.halt
@@ -86,3 +97,17 @@ def test_fast_path_failure_goes_to_the_fallback_once(monkeypatch) -> None:  # no
 
 async def _nothing():  # noqa: ANN202
     yield
+
+
+def test_hand_over_failures_never_fall_back_to_raw_sdk_motion() -> None:
+    import asyncio
+
+    from point_and_pick.skills import agent_loop
+
+    loop = agent_loop.AgentLoop.__new__(agent_loop.AgentLoop)
+    cast(Any, loop).router = SimpleNamespace(robot=object())
+    for tool in ("place_on_hand", "take_from_hand", "give_to_hand"):
+        assert (
+            asyncio.run(loop._with_fallback(tool, "can't see a hand"))
+            == "can't see a hand"
+        )

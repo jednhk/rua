@@ -10,11 +10,16 @@ import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from point_and_pick.rigid_transforms import Matrix4, invert, make_transform
 from point_and_pick.station_frames import ToolPose
+
+Joints = Sequence[float] | NDArray[Any]
+"""Joint angles in radians: a list or an array."""
 
 JOINT_NAMES = (
     "shoulder_pan",
@@ -53,9 +58,7 @@ class ArmKinematics:
         """Joint limits from the URDF (the station's SO-101 profile uses the
         same; a local profile may be tighter, which the station still refuses)."""
 
-    def inside_limits(
-        self, joints: Sequence[float], margin: float = 0.01
-    ) -> np.ndarray:
+    def inside_limits(self, joints: Joints, margin: float = 0.01) -> np.ndarray:
         """`joints` clipped to `margin` inside the URDF limits."""
         return np.clip(
             np.asarray(joints, float), self.lower + margin, self.upper - margin
@@ -63,16 +66,22 @@ class ArmKinematics:
 
     @classmethod
     def matching(
-        cls, joints: Sequence[float], tool: ToolPose, urdf: Path = DEFAULT_URDF
+        cls, joints: Joints, tool: ToolPose | None, urdf: Path = DEFAULT_URDF
     ) -> "ArmKinematics":
-        """Build the chain and anchor the tool point to one station reading."""
+        """Build the chain and anchor the tool point to one station reading.
+        `tool` is the station's tool pose (`tool_pose_of(state)`), which is None
+        before the arm has one: that is refused with a clear error."""
+        if tool is None:
+            raise RuntimeError(
+                "the station reports no tool pose yet; is the arm enabled?"
+            )
         chain = _load_chain(urdf, WRIST_LINK)
         bare = cls(chain, np.eye(4))
         return cls(
             chain, invert(bare.world_from_gripper(joints)) @ tool.world_from_tool
         )
 
-    def world_from_gripper(self, joints: Sequence[float]) -> Matrix4:
+    def world_from_gripper(self, joints: Joints) -> Matrix4:
         angles = dict(zip(JOINT_NAMES, joints, strict=True))
         transform = np.eye(4)
         for joint in self._chain:
@@ -83,10 +92,10 @@ class ArmKinematics:
                 )
         return transform
 
-    def world_from_tool(self, joints: Sequence[float]) -> Matrix4:
+    def world_from_tool(self, joints: Joints) -> Matrix4:
         return self.world_from_gripper(joints) @ self.gripper_from_tool
 
-    def disagreement_mm(self, joints: Sequence[float], tool: ToolPose) -> float:
+    def disagreement_mm(self, joints: Joints, tool: ToolPose) -> float:
         """How far our tool position is from the station's, for a sanity check."""
         ours = self.world_from_tool(joints)[:3, 3]
         return float(np.linalg.norm(ours - np.asarray(tool.position_m)) * 1000)
@@ -111,20 +120,21 @@ def _load_chain(urdf: Path, end_link: str) -> list[_Joint]:
         axis = element.find("axis")
         moving = element.get("type") in ("revolute", "continuous")
         limit = element.find("limit")
+        lower = None if limit is None else limit.get("lower")
+        upper = None if limit is None else limit.get("upper")
         limits = (
-            (float(limit.get("lower")), float(limit.get("upper")))
+            (float(lower), float(upper))
             if element.get("type") == "revolute"
-            and limit is not None
-            and limit.get("lower") is not None
-            and limit.get("upper") is not None
+            and lower is not None
+            and upper is not None
             else None
         )
-        joints_by_child[element.find("child").get("link")] = (
-            element.find("parent").get("link"),
+        joints_by_child[_attribute(element, "child", "link")] = (
+            _attribute(element, "parent", "link"),
             _Joint(
-                name=element.get("name"),
+                name=element.get("name") or "",
                 parent_from_joint=make_transform(_rotation_from_rpy(*rpy), xyz),
-                axis=np.array([float(v) for v in axis.get("xyz").split()])
+                axis=np.array([float(v) for v in (axis.get("xyz") or "0 0 1").split()])
                 if moving and axis is not None
                 else None,
                 limits=limits,
@@ -160,3 +170,12 @@ def _axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
         [[0, -unit[2], unit[1]], [unit[2], 0, -unit[0]], [-unit[1], unit[0], 0]]
     )
     return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
+
+
+def _attribute(element: ET.Element, child: str, name: str) -> str:
+    """`<child name="...">` of a URDF joint; a clear error if it is missing."""
+    found = element.find(child)
+    value = None if found is None else found.get(name)
+    if value is None:
+        raise ValueError(f"URDF joint {element.get('name')!r} has no {child} {name}")
+    return value

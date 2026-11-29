@@ -194,7 +194,7 @@ async def _dry_run(
     _print_line(ray)
     current = np.asarray((await station.arm(arm).state()).measured_joints)
     try:
-        start = upward_camera_pivot(calibration, tracker.kinematics, current)
+        start = upward_camera_pivot(calibration, tracker.arm_kinematics, current)
         print("Before the sweep: pivot the wrist camera upward by 15 deg.")
     except ValueError as reason:
         start = current
@@ -254,7 +254,7 @@ async def _one_search(
         start = np.asarray((await station.arm(arm).state()).measured_joints)
         aimer = CameraAimer(
             calibration,
-            tracker.kinematics,
+            tracker.arm_kinematics,
             start,
             aim_pixel=aim_pixel_at_height(calibration, settings.hand_at),
         )
@@ -308,7 +308,7 @@ async def _pivot_camera_up(
     """
     try:
         raised = upward_camera_pivot(
-            calibration, tracker.kinematics, np.asarray(hand_pose)
+            calibration, tracker.arm_kinematics, np.asarray(hand_pose)
         )
     except ValueError as reason:
         print(f"Skipping the upward pivot: {reason}")
@@ -332,11 +332,11 @@ async def _plan_stops(
     """Look along the line by turning the camera; travel only if that sees nothing."""
     if current is None:
         current = np.asarray((await station.arm(arm).state()).measured_joints)
-    stops = plan_gaze_sweep(tracker.kinematics, calibration, ray, current)
+    stops = plan_gaze_sweep(tracker.arm_kinematics, calibration, ray, current)
     if stops:
         return stops
     print("Turning the camera can't see along that line; trying look poses instead.")
-    return await plan_sweep(station, arm, tracker.kinematics, calibration, ray)
+    return await plan_sweep(station, arm, tracker.arm_kinematics, calibration, ray)
 
 
 async def _tracker(
@@ -405,7 +405,8 @@ async def _sweep(
             break
         image, joints = await _settled_frame(station, settings.camera, history)
         world_from_camera = (
-            tracker.kinematics.world_from_tool(joints) @ calibration.tool_from_camera
+            tracker.arm_kinematics.world_from_tool(joints)
+            @ calibration.tool_from_camera
         )
         with_line = image.copy()
         draw_ray(with_line, calibration, world_from_camera, ray, line_end)

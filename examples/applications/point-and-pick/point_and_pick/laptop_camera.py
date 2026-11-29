@@ -37,7 +37,9 @@ class LaptopCamera:
         self._capture = cv2.VideoCapture(device, cv2.CAP_V4L2)
         if not self._capture.isOpened():
             raise RuntimeError(f"Could not open the camera at {device}")
-        self._capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        # VideoWriter_fourcc exists at runtime but not in OpenCV's type stubs.
+        fourcc = getattr(cv2, "VideoWriter_fourcc")(*"MJPG")  # noqa: B009
+        self._capture.set(cv2.CAP_PROP_FOURCC, fourcc)
         self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         self._capture.set(cv2.CAP_PROP_FPS, fps)
@@ -50,7 +52,7 @@ class LaptopCamera:
             ok, image = self._capture.read()
             if not ok:
                 raise RuntimeError("The camera stopped delivering frames")
-            yield image, time.time()
+            yield np.asarray(image, dtype=np.uint8), time.time()
 
     def close(self) -> None:
         self._capture.release()
@@ -108,7 +110,7 @@ class StationCamera:
                 if snapshot.captured_at_unix_ns is not None
                 else snapshot.retrieved_between_unix_seconds[0]
             )
-            yield image, captured
+            yield np.asarray(image, dtype=np.uint8), captured
 
     def close(self) -> None:
         self._loop.run_until_complete(self._client.__aexit__(None, None, None))

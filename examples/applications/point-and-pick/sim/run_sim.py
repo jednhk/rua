@@ -18,6 +18,7 @@ import json
 import math
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -25,11 +26,12 @@ FIXTURE = HERE.parents[2] / "mujoco_sim"
 sys.path.insert(0, str(FIXTURE))
 
 import cyclopts  # noqa: E402
-from arm_config import load_station_arms  # noqa: E402
-from camera_server import CAMERA_SOCKET_NAME, CameraServer  # noqa: E402
-from mujoco_runtime import mujoco  # noqa: E402
+import numpy as np  # noqa: E402
+from arm_config import load_station_arms  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
+from camera_server import CAMERA_SOCKET_NAME, CameraServer  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
+from mujoco_runtime import mujoco  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 from PIL import Image  # noqa: E402
-from scene import (  # noqa: E402
+from scene import (  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
     FRAME_HEIGHT,
     FRAME_WIDTH,
     WRIST_CAMERA_NAME,
@@ -38,8 +40,8 @@ from scene import (  # noqa: E402
     overview_camera,
     scene_name,
 )
-from settings import MujocoSettings  # noqa: E402
-from sim_plant import PlantArm, serve_plants  # noqa: E402
+from settings import MujocoSettings  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
+from sim_plant import PlantArm, serve_plants  # noqa: E402  # ty: ignore[import-not-found] - MuJoCo fixture module (examples/mujoco_sim), on sys.path when run
 
 TABLE_SCENE = HERE / "table_scene.xml"
 SCENE_CAMERA = "scene"
@@ -128,7 +130,9 @@ def main(
     last_written = 0.0
     window = None
     if viewer:
-        from mujoco import viewer as mujoco_viewer  # needs a display: only when asked
+        from mujoco import (  # needs a display: only when asked
+            viewer as mujoco_viewer,  # ty: ignore[missing-module-member] - a submodule loaded on demand
+        )
 
         window = mujoco_viewer.launch_passive(model, data)
         window.cam.lookat[:] = (0.15, 0.05, 0.05)
@@ -166,9 +170,9 @@ def main(
             renderer.close()
 
 
-def _yaw_deg(quaternion_wxyz: object) -> float:
+def _yaw_deg(quaternion_wxyz: Sequence[float] | np.ndarray) -> float:
     """Turn about world Z of a body's orientation, in degrees."""
-    w, x, y, z = (float(v) for v in quaternion_wxyz)  # type: ignore[union-attr]
+    w, x, y, z = (float(v) for v in quaternion_wxyz)
     return math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
 
 

@@ -33,9 +33,9 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import numpy as np
 from calibrate_wrist_camera import CALIBRATION_FILE
@@ -128,7 +128,7 @@ def print_steps(steps: list[dict[str, object]]) -> None:
 
 
 @contextlib.asynccontextmanager
-async def arm_session(requested_arm: str | None) -> AsyncIterator[ArmContext]:
+async def arm_session(requested_arm: str | None) -> AsyncGenerator[ArmContext]:
     """Lease and power the arm; always stop it and offer torque off afterwards."""
     load_environment()
     calibration = WristCameraCalibration.load(CALIBRATION)
@@ -158,7 +158,7 @@ async def plan_then_run(
         log(name, False, stage="plan", **planned.data)
         save_images(f"{name}-plan", planned)
         return None
-    print_steps(planned.data["steps"])  # type: ignore[arg-type]
+    print_steps(cast(list[dict[str, object]], planned.data["steps"]))
     save_images(f"{name}-plan", planned)
     if not await confirm("Run this plan?"):
         log(name, None, stage="plan", note="not run", steps=planned.data["steps"])
@@ -412,7 +412,8 @@ async def _locate(label: str, requested_arm: str | None) -> None:
                 error_mm = None
                 if typed and point:
                     x, y = (float(v) for v in typed.replace(" ", "").split(","))
-                    error_mm = round(float(np.hypot(point[0] - x, point[1] - y)))  # type: ignore[index]
+                    at = cast(list[float], point)
+                    error_mm = round(float(np.hypot(at[0] - x, at[1] - y)))
                     print(f"  Error: {error_mm} mm")
                 log(
                     "locate",

@@ -33,6 +33,10 @@ The arm is a physical SO-101. Use MuJoCo only for training or when asked.
 - R5: Keep an immediate stop in reach. `station.arm(name).stop()` needs no lease.
 - R6: When tracking a person (hand, gesture), only rotate the camera (pan, wrist
   flex). Never move the tool toward the person.
+  Exception (user decision, Point and Pick): the hand-over skills
+  (`give_to_hand`, `place_on_hand`, `take_from_hand`) come down to the hand at
+  0.25 rad/s. Nothing else may move toward a person: hand-over failures are
+  never handed to the raw-SDK fallback.
 - R7: Keep calibration, private profiles and recordings out of commits.
 
 ### Grounding vision in robot coordinates

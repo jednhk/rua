@@ -16,7 +16,15 @@ while True:
             image = cv2.imread(str(VIEW))
             if image is not None:
                 if time.time() - mtime > 1.0:
-                    cv2.putText(image, "STALE (tracker not running)", (15, 700), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+                    cv2.putText(
+                        image,
+                        "STALE (tracker not running)",
+                        (15, 700),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        1.0,
+                        (0, 0, 255),
+                        3,
+                    )
                 cv2.imshow("fast pick: live tracking", image)
                 last = mtime
     except FileNotFoundError:

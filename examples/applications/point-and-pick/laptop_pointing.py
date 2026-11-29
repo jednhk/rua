@@ -556,4 +556,7 @@ def _at_least(image: NDArray[np.uint8], size_px: int) -> NDArray[np.uint8]:
     scale = size_px / max(image.shape[:2])
     if scale <= 1:
         return image
-    return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return np.asarray(
+        cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC),
+        dtype=np.uint8,
+    )

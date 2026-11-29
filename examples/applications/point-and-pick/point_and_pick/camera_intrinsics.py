@@ -60,8 +60,8 @@ def calibrate_intrinsics(
     intrinsics = CameraIntrinsics(
         image_width=width,
         image_height=height,
-        camera_matrix=camera_matrix,
-        distortion=distortion.reshape(-1),
+        camera_matrix=np.asarray(camera_matrix, dtype=np.float64),
+        distortion=np.asarray(distortion, dtype=np.float64).reshape(-1),
     )
     camera_from_board = [
         make_transform(rotation_from_rodrigues(rotation), translation)
@@ -84,7 +84,7 @@ def calibrate_intrinsics(
 def project_points(
     intrinsics: CameraIntrinsics,
     camera_from_points: Matrix4,
-    points: NDArray[np.float64],
+    points: NDArray[np.floating],
 ) -> NDArray[np.float64]:
     """Project 3D points (Nx3, in the frame `camera_from_points` maps from) to pixels."""
     rotation_vector, _ = cv2.Rodrigues(camera_from_points[:3, :3])
@@ -95,7 +95,7 @@ def project_points(
         intrinsics.camera_matrix,
         intrinsics.distortion,
     )
-    return pixels.reshape(-1, 2)
+    return np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
 
 
 def reprojection_error_px(
@@ -130,4 +130,6 @@ def fit_to_size(image: NDArray[np.uint8], width: int, height: int) -> NDArray[np
             f"The camera sends {image_width}x{image_height}, a different shape from "
             f"the {width}x{height} its lens was solved at (did it rotate?)"
         )
-    return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    return np.asarray(
+        cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA), dtype=np.uint8
+    )

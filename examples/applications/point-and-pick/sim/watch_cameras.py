@@ -104,13 +104,16 @@ def main(
                     2,
                 )
                 shown[index] = frame
-            height = min(frame.shape[0] for frame in shown)
+            ready = [frame for frame in shown if frame is not None]
+            if not ready:
+                continue
+            height = min(frame.shape[0] for frame in ready)
             cv2.imshow(
                 WINDOW,
                 np.hstack(
                     [
                         cv2.resize(f, (round(f.shape[1] * height / f.shape[0]), height))
-                        for f in shown
+                        for f in ready
                     ]
                 ),
             )

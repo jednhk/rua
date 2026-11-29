@@ -16,8 +16,12 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from livekit import rtc  # ty: ignore[import-not-found] - optional demo dependency, not in examples/python
 
 PHONE_PAGE = "https://hebbian-robotics.github.io/livekit-cameras/"
 
@@ -36,46 +40,71 @@ class PhoneFeed:
         self._tasks: list[asyncio.Task] = []
 
     def _token(self, identity: str, publish: bool) -> str:
-        from livekit import api
+        from livekit import api  # ty: ignore[import-not-found] - optional demo dependency, not in examples/python
 
-        grants = api.VideoGrants(room_join=True, room=self.room_name, can_publish=publish, can_subscribe=not publish)
-        return (api.AccessToken(self.key, self.secret).with_identity(identity).with_name(identity)
-                .with_grants(grants).with_ttl(__import__("datetime").timedelta(hours=2)).to_jwt())
+        grants = api.VideoGrants(
+            room_join=True,
+            room=self.room_name,
+            can_publish=publish,
+            can_subscribe=not publish,
+        )
+        return (
+            api.AccessToken(self.key, self.secret)
+            .with_identity(identity)
+            .with_name(identity)
+            .with_grants(grants)
+            .with_ttl(__import__("datetime").timedelta(hours=2))
+            .to_jwt()
+        )
 
     def invite(self, out_dir: Path) -> str:
         """Phone link + QR code (PNG, opened on screen). Returns the link."""
-        link = PHONE_PAGE + "#" + urllib.parse.urlencode({"url": self.url, "token": self._token(self.camera, True)})
+        link = (
+            PHONE_PAGE
+            + "#"
+            + urllib.parse.urlencode(
+                {"url": self.url, "token": self._token(self.camera, True)}
+            )
+        )
         try:
-            import qrcode
+            import qrcode  # ty: ignore[import-not-found] - optional demo dependency, not in examples/python
 
             out_dir.mkdir(parents=True, exist_ok=True)
             path = out_dir / "phone_qr.png"
             qrcode.make(link).save(path)
             subprocess.run(["open", str(path)], check=False)
-        except Exception as error:  # noqa: BLE001 -- the link alone still works
+        except Exception as error:
             print(f"(no QR image: {error})")
         return link
 
     async def start(self) -> None:
         """Join the room as a viewer and keep the newest phone frame."""
-        from livekit import rtc
+        from livekit import rtc  # ty: ignore[import-not-found] - optional demo dependency, not in examples/python
 
         self._room = rtc.Room()
 
         @self._room.on("track_subscribed")
-        def _on_track(track, publication, participant) -> None:  # noqa: ARG001
+        def _on_track(
+            track: rtc.Track,
+            publication: rtc.RemoteTrackPublication,
+            participant: rtc.RemoteParticipant,
+        ) -> None:
             if track.kind == rtc.TrackKind.KIND_VIDEO:
                 self._tasks.append(asyncio.create_task(self._consume(track)))
 
-        await self._room.connect(self.url, self._token(f"demo-viewer-{uuid.uuid4().hex[:4]}", False))
+        await self._room.connect(
+            self.url, self._token(f"demo-viewer-{uuid.uuid4().hex[:4]}", False)
+        )
 
-    async def _consume(self, track) -> None:
-        from livekit import rtc
+    async def _consume(self, track: "rtc.Track") -> None:
+        from livekit import rtc  # ty: ignore[import-not-found] - optional demo dependency, not in examples/python
 
         stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24)
         async for event in stream:
             frame = event.frame
-            rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
+            rgb = np.frombuffer(frame.data, dtype=np.uint8).reshape(
+                frame.height, frame.width, 3
+            )
             self.latest = rgb[:, :, ::-1].copy()  # BGR for OpenCV
             self.latest_at = time.time()
             self.frames += 1

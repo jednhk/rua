@@ -18,6 +18,7 @@ plan_id), then the real run with that plan_id.
 
 import math
 import time
+from typing import cast
 
 import numpy as np
 
@@ -179,7 +180,7 @@ class LookAt(Skill[LookAtInput]):
         plan = ctx.plans.take(args.plan_id, self.name, key, joints)
         if isinstance(plan, str):
             return SkillResult.error(plan)
-        failed = await ctx.move(plan.payload["joints"])  # type: ignore[arg-type]
+        failed = await ctx.move(cast(list[float], plan.payload["joints"]))
         if failed is not None:
             return failed
         found = await locate(ctx, Target(label=str(plan.payload["label"])), rebox=True)

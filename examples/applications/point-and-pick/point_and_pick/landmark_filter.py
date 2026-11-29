@@ -58,7 +58,10 @@ class OneEuroFilter:
         dt = time_s - self._time
         raw_derivative = (value - self._value) / dt
         a_d = _alpha(self.derivative_cutoff_hz, dt)
-        self._derivative = a_d * raw_derivative + (1 - a_d) * self._derivative
+        previous = (
+            self._derivative if self._derivative is not None else np.zeros_like(value)
+        )
+        self._derivative = a_d * raw_derivative + (1 - a_d) * previous
         cutoff = self.min_cutoff_hz + self.beta * np.abs(self._derivative)
         tau = 1.0 / (2.0 * np.pi * cutoff)
         a = 1.0 / (1.0 + tau / dt)

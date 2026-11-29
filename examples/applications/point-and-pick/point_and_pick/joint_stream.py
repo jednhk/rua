@@ -14,6 +14,9 @@ import asyncio
 import re
 import uuid
 from collections.abc import Sequence
+from typing import Any
+
+from numpy.typing import NDArray
 
 from hebbian_rua import StationClient
 from hebbian_rua.client.contract.station_api import StationStreamJointsCommand
@@ -38,7 +41,7 @@ class JointStream:
         station: StationClient,
         lease: Lease,
         arm: str,
-        start_joints: Sequence[float],
+        start_joints: Sequence[float] | NDArray[Any],
         max_joint_speed_rad_s: float,
     ) -> None:
         self._station = station
@@ -81,12 +84,12 @@ class JointStream:
         # ROBOT-SAFETY: always end with an explicit stop and hold.
         await self._station.arm(self._arm).stop()
 
-    def set_goal(self, joints: Sequence[float]) -> None:
+    def set_goal(self, joints: Sequence[float] | NDArray[Any]) -> None:
         if self.ended is not None:
             raise StreamEnded(self.ended)
         self._goal = self._clamped(joints)
 
-    def _clamped(self, joints: Sequence[float]) -> list[float]:
+    def _clamped(self, joints: Sequence[float] | NDArray[Any]) -> list[float]:
         result = list(joints)
         for joint, (lower, upper) in self._limits.items():
             result[joint] = min(

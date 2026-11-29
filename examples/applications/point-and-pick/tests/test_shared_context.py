@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any, cast
 
 from point_and_pick.shared_context import ContextItem, SharedContext
 
@@ -35,7 +36,7 @@ class SharedContextTest(unittest.TestCase):
         assert found is not None
         self.assertEqual(found.label, "red tape roll")
         self.assertIsNone(shared.find("green bottle"))
-        angles = shared.by_angle()["wrist"]["angles_deg"]  # type: ignore[index]
+        angles = cast(dict[str, Any], shared.by_angle()["wrist"])["angles_deg"]
         self.assertEqual(angles["+0"], ["red marker", "red tape roll"])
         self.assertEqual(angles["+41"], ["white tape roll"])
 

@@ -43,6 +43,11 @@ DEFAULT_PROVIDER: AgentProvider = "gemini"
 DEFAULT_MODEL = "gemini-4-carbon"
 SDK_FALLBACK = os.environ.get("POINT_AND_PICK_SDK_FALLBACK", "1") != "0"
 """After a skill fails (not a halt), try once with direct SDK control (sdk_fallback.py)."""
+NO_FALLBACK_SKILLS = frozenset(
+    {"give_to_hand", "place_on_hand", "take_from_hand", "wave_hi"}
+)
+"""Skills near a person: a failure is reported, never handed to raw SDK motion
+(hand-overs only ever move through these 0.25 rad/s skills)."""
 DEFAULT_THINKING_LEVEL: ThinkingChoice = "low"
 MAX_ROUNDS = 12
 """Enough for list, look/preview and pick/sequence with verification."""
@@ -69,8 +74,9 @@ INSTRUCTIONS = """\
 You control an SO-101 robot arm next to a person at a desk through both high-level
 Point and Pick skills and direct Hebbian SDK robot tools. Events arrive when the
 person gestures or types a request:
-- gesture "pointing": the person pointed; pointed_at names the item, if known.
-- gesture "hand_held_out": the person is holding a hand out steadily. Look at
+- gesture "pointing": the person pointed; pointed_item names the item when the
+  scene camera is calibrated, else scene_message does.
+- gesture "open_hand" / "cupped_hand": the person is holding a hand out steadily. Look at
   the hand close-up: its shape says what they expect. An empty open palm facing
   up asks to be given something small or flat; a curved grip is shaped for a
   bottle or cup about that wide; a hand holding something offers it to be taken.
@@ -170,7 +176,12 @@ class AgentLoop:
         fallback model, following Hebbian's harness (sdk_fallback.py). Failed
         direct SDK calls aren't handed to it again."""
         robot = self.router.robot
-        if not SDK_FALLBACK or robot is None or tool in DEFAULT_ROBOT_TOOLS:
+        if (
+            not SDK_FALLBACK
+            or robot is None
+            or tool in DEFAULT_ROBOT_TOOLS
+            or tool in NO_FALLBACK_SKILLS
+        ):
             return failure
         summary, halted = await run_sdk_fallback(
             robot.station,

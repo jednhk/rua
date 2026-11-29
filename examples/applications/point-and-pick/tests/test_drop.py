@@ -1,11 +1,13 @@
 """track_n_drop planning: the most vertical tilt whose poses all solve wins."""
 
 import asyncio
+from typing import cast
 
 import numpy as np
-import pytest
-from point_and_pick.grasp_pose import TILTS_DEG
+import pytest  # ty: ignore[import-not-found] - the test runner, installed with `--with pytest`
+from point_and_pick.grasp_pose import TILTS_DEG, GraspPlan
 from point_and_pick.skills import drop
+from point_and_pick.skills.arm import ArmContext
 
 
 def test_plan_drop_takes_most_vertical_reachable_tilt(
@@ -27,7 +29,9 @@ def test_plan_drop_takes_most_vertical_reachable_tilt(
 
     monkeypatch.setattr(drop, "_solve", fake_solve)
     ctx = type("Ctx", (), {"station": None, "arm": "a"})()
-    plan = asyncio.run(drop._plan_drop(ctx, "top", np.array([0.3, 0.0, 0.05])))
+    plan = asyncio.run(
+        drop._plan_drop(cast(ArmContext, ctx), "top", np.array([0.3, 0.0, 0.05]))
+    )
     assert not isinstance(plan, str)
     path, lift, tilt = plan
     assert tilt == TILTS_DEG["top"][2]
@@ -44,7 +48,9 @@ def test_plan_drop_reports_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(drop, "_solve", none_solve)
     ctx = type("Ctx", (), {"station": None, "arm": "a"})()
-    plan = asyncio.run(drop._plan_drop(ctx, "side", np.array([0.5, 0.0, 0.05])))
+    plan = asyncio.run(
+        drop._plan_drop(cast(ArmContext, ctx), "side", np.array([0.5, 0.0, 0.05]))
+    )
     assert isinstance(plan, str)
     assert "no side drop" in plan
 
@@ -87,11 +93,11 @@ def test_widen_only_after_a_centred_close_stops_short() -> None:
     from point_and_pick.skills.grasp import _stopped_on_top
 
     short = SkillResult.error("move stopped_short", detail="something is in the way")
-    centred = SimpleNamespace(strategy="centred")
-    pressed = SimpleNamespace(strategy="offset_and_press")
-    assert _stopped_on_top(short, centred)  # type: ignore[arg-type]
-    assert not _stopped_on_top(short, pressed)  # type: ignore[arg-type]
+    centred = cast(GraspPlan, SimpleNamespace(strategy="centred"))
+    pressed = cast(GraspPlan, SimpleNamespace(strategy="offset_and_press"))
+    assert _stopped_on_top(short, centred)
+    assert not _stopped_on_top(short, pressed)
     tripped = SkillResult({"error": "move stopped_short"}, is_error=True, halt=True)
-    assert not _stopped_on_top(tripped, centred)  # type: ignore[arg-type]
+    assert not _stopped_on_top(tripped, centred)
     rejected = SkillResult.error("move rejected")
-    assert not _stopped_on_top(rejected, centred)  # type: ignore[arg-type]
+    assert not _stopped_on_top(rejected, centred)

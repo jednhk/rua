@@ -135,15 +135,28 @@ class PointingTracker:
         """(arm joints, world_from_camera) when the frame was captured."""
         if self.fixed_world_from_camera is not None:
             return None, self.fixed_world_from_camera
-        if self.history.failure is not None:
-            raise RuntimeError("Lost the arm's joint history") from self.history.failure
-        joints = self.history.joints_at(captured)
+        history = self.history
+        if history is None:  # __init__ requires it without a fixed camera pose
+            raise RuntimeError("a wrist-camera tracker needs the arm's joint history")
+        if history.failure is not None:
+            raise RuntimeError("Lost the arm's joint history") from history.failure
+        joints = history.joints_at(captured)
         if joints is None:
             return None, None
         pose = (
-            self.kinematics.world_from_tool(joints) @ self.calibration.tool_from_camera
+            self.arm_kinematics.world_from_tool(joints)
+            @ self.calibration.tool_from_camera
         )
         return joints, pose
+
+    @property
+    def arm_kinematics(self) -> ArmKinematics:
+        """The arm's kinematics (a wrist-camera tracker always has them)."""
+        if self.kinematics is None:
+            raise RuntimeError(
+                "this tracker uses a fixed camera: it has no arm kinematics"
+            )
+        return self.kinematics
 
     def annotate(self, image: NDArray[np.uint8], frame: PointingFrame) -> None:
         if frame.hand is not None:
@@ -212,10 +225,9 @@ def draw_ray(
             or (endpoints > coordinate_limits.max).any()
         ):
             continue
+        (x0, y0), (x1, y1) = endpoints.astype(np.float64)
         visible, clipped_start, clipped_end = cv2.clipLine(
-            (0, 0, width, height),
-            tuple(int(value) for value in start),
-            tuple(int(value) for value in end),
+            (0, 0, width, height), (int(x0), int(y0)), (int(x1), int(y1))
         )
         if visible:
             cv2.line(image, clipped_start, clipped_end, (0, 220, 255), 3)

@@ -218,19 +218,52 @@ class GestureSession:
 
 
 class SceneObserveFirst(SceneObserve):
-    """scene_observe that records it ran, for prompt_wrist's check."""
+    """scene_observe that records it ran, for prompt_wrist's check.
+
+    Supports both a calibrated 3D scene camera and an uncalibrated/locked phone
+    scene stream (listing visible objects without relying on stale 3D poses).
+    """
 
     def __init__(
-        self, ctx: ArmContext, shared: SharedContext, session: GestureSession
+        self,
+        ctx: ArmContext,
+        shared: SharedContext,
+        session: GestureSession,
+        latest_scene: Callable[[], np.ndarray] | None = None,
     ) -> None:
         super().__init__(ctx, shared)
         self._session = session
+        self._latest_scene = latest_scene
 
     async def run(self, args: NoInput) -> SkillResult:
-        result = await super().run(args)
-        if not result.is_error:
-            self._session.observed = True
-        return result
+        if self._ctx.scene is not None and not self._ctx.phone_search_locked:
+            result = await super().run(args)
+            if not result.is_error:
+                self._session.observed = True
+            return result
+        if self._latest_scene is None:
+            return SkillResult.error("no scene camera frame available yet")
+        try:
+            image = self._latest_scene()
+        except Exception as exc:
+            return SkillResult.error(str(exc))
+        objects, _ = await self._ctx.finder.list_views(
+            [("The scene camera's view.", image)]
+        )
+        self._session.observed = True
+        return SkillResult(
+            {
+                "calibrated": False,
+                "items": [
+                    {"label": o.label, "box_px": list(o.box_px)} for o in objects
+                ],
+                "note": (
+                    "Scene camera is uncalibrated; inspect the attached scene image "
+                    "(and the drawn index-finger ray when pointing) to name the "
+                    "exact target item in prompt_wrist."
+                ),
+            }
+        )
 
 
 class PromptInput(SkillInput):
