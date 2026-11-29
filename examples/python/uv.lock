@@ -1585,6 +1585,7 @@ dependencies = [
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
     { name = "pydantic" },
+    { name = "sounddevice" },
 ]
 
 [package.metadata]
@@ -1601,6 +1602,7 @@ requires-dist = [
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.39" },
     { name = "opentelemetry-sdk", specifier = ">=1.39" },
     { name = "pydantic", specifier = ">=2.11" },
+    { name = "sounddevice", specifier = ">=0.5" },
 ]
 
 [[package]]
