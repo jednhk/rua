@@ -61,8 +61,15 @@ SCAN_EVERY_S = 6.0
 SIDE_PICK_ABOVE_MM = 50  # taller than this: approach from the side; otherwise from the top
 TOP_SHIFT_SOLID = -0.020  # robot's right: the jaw clipped the box edge at -0.010 (2026-11-29 demo run)
 TOP_SHIFT_WALL = -0.010  # wall grip: the fixed jaw clipped the tape wall at 0.0
-SIDE_TILTS_DEG = (0, 15, 30, 45, 60)  # side approach, degrees below horizontal (SO-101 can't reach low + flat)
+SIDE_TILTS_DEG = (0, 15, 30, 45, 60, 75)  # side approach, degrees below horizontal (SO-101 can't reach low + flat)
 FIRST_HOVER_SLACK_M = 0.012  # first hover move may stop this short at the edge of reach; PD corrects
+DIRECT_GRASP = True  # grasp from the calibrated first sighting: no re-detection or PD at hover ("precise on" = PD)
+SOLID_EDGE_MARGIN_M = 0.010  # fixed (right) jaw this far right of a solid object's right edge
+WALL_INSET_M = 0.012  # hollow: fixed jaw this far inside the left edge, i.e. in the hole next to the left wall
+PHONE_CALIBRATION = fp.HERE / "calibration" / "phone_homography.json"
+BOARD_SQUARE_M = 0.034  # measured printed ChArUco square
+DROP_ZONE = (0.22, 0.0)  # where to drop when only the iPhone sees the hand (wrist view blocked by the object)
+WRIST_HAND_GRACE_S = 1.5  # wrist sees no hand this long while the iPhone does: use the drop zone
 SIDE_OPEN = 0.85
 SIDE_STANDOFF_M = 0.07  # pre-grasp distance in front of the object's near face
 MAX_OBJECTS = 5
@@ -102,8 +109,8 @@ def words_of(text: str) -> set:
     return {w for w in re.findall(r"[a-z]+", text.lower()) if w not in stop and len(w) > 1}
 
 
-SCENE_PROMPT = """Image 1 is from a fixed iPhone camera across the table from the robot, at about table-top
-height, facing the robot: a front view, so judge object heights from it.{wrist_line}
+SCENE_PROMPT = """Image 1 is from a fixed iPhone camera looking straight down at a robot's table from above
+(a top view).{wrist_line}
 List the distinct objects on the table that a small robot gripper could pick up. Ignore the robot
 itself, its gripper finger, the black and white checkerboard, cables, laptops, mats, and people.
 For each object give:
@@ -310,8 +317,8 @@ class Demo:
                         else "" if scene is not None else ""),
             box_image=box_image, n=MAX_OBJECTS)
         if scene is None:  # wrist only: image 1 is the wrist view
-            prompt = prompt.replace("Image 1 is from a fixed iPhone camera across the table from the robot, at about table-top\n"
-                                    "height, facing the robot: a front view, so judge object heights from it.",
+            prompt = prompt.replace("Image 1 is from a fixed iPhone camera looking straight down at a robot's table from above\n"
+                                    "(a top view).",
                                     "Image 1 is from a robot's wrist camera looking down at its table.")
         self.last_scan = now
         answer = await ask_json_images(prompt, images)
@@ -383,6 +390,7 @@ class Demo:
             if score > 0.55:
                 point = fp.table_point(self.calibration, state, ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), self.mid_z(obj))
                 obj.xy, obj.box = point[:2], box
+                obj.sighting_state = state
                 fp.publish_view(image, box, score, f"{obj.name.upper()}: locked from catalog")
                 return obj
         log(f"'{query}' not ready in the catalog: asking the vision model")
@@ -397,7 +405,39 @@ class Demo:
         obj = self.resolve(query) or self.objects.get(str(answer["name"]).lower())
         if obj is None or obj.xy is None:
             raise SystemExit(f"found '{query}' but couldn't place it")
+        obj.sighting_state = state
         return obj
+
+    # ---- calibrated geometry from the first sighting
+
+    def edges_world(self, obj: Obj, state) -> dict | None:
+        """The object's left/right edges and centre on the table (metres), from its box in the
+        observe-view frame and the calibrated camera, intersected at its top-face height."""
+        if obj.box is None or state is None:
+            return None
+        x1, y1, x2, y2 = obj.box
+        yc = (y1 + y2) / 2
+        z_top = max(0.0, obj.height_mm / 1000) - TABLE_OFFSET
+        pts = [fp.table_point(self.calibration, state, (u, yc), z_top) for u in (x1, x2)]
+        centre = fp.table_point(self.calibration, state, ((x1 + x2) / 2, yc), z_top)
+        if any(p is None for p in pts) or centre is None:
+            return None
+        a, b = pts[0][:2], pts[1][:2]
+        left, right = (a, b) if a[1] > b[1] else (b, a)  # robot's left = +y
+        return {"left_y": float(left[1]), "right_y": float(right[1]), "centre": centre[:2],
+                "width_m": float(abs(left[1] - right[1]))}
+
+    async def move_hover(self, xy) -> np.ndarray:
+        """Jaws-down hover over xy; tolerate stopping a little short at the edge of reach."""
+        result = await self.lease.arm(self.arm).move_to_pose([float(xy[0]), float(xy[1]), fp.HOVER_Z],
+                                                             self.orient_down, max_joint_speed=fp.FAST)
+        if not result.completed:
+            raise SystemExit(f"hover move: {result.outcome} {result.detail}")
+        limited = getattr(result.record.command, "pose_limited", None) if result.was_limited else None
+        short = getattr(limited, "position_shortfall_meters", 0.0) or 0.0
+        if short > FIRST_HOVER_SLACK_M:
+            raise SystemExit(f"out of jaws-down reach (hover {short * 1000:.0f} mm short)")
+        return np.array((await self.station.arm(self.arm).state()).tool.position[:2])
 
     # ---- PD lock at hover
 
@@ -459,7 +499,7 @@ class Demo:
             pre = grasp - z_axis * (half + SIDE_STANDOFF_M)
             ok = True
             for point in (pre, grasp):
-                pose = fp.ik_pose(await self.station.arm(self.arm).preview_pose([float(v) for v in point], orient), 0.004)
+                pose = fp.ik_pose(await self.station.arm(self.arm).preview_pose([float(v) for v in point], orient), 0.010)
                 ok = ok and pose is not None
             if ok:
                 chosen = (tilt, orient, grasp, pre)
@@ -488,8 +528,13 @@ class Demo:
     async def which(self, query: str) -> None:
         obj = await self.locate_now(query)
         log(f"pointing at the {obj.name}")
-        locked = await self.lock(obj, "right")
-        centre = locked[:2] + self.hover_offset  # tool over the object's centre
+        edges = self.edges_world(obj, getattr(obj, "sighting_state", None)) if DIRECT_GRASP else None
+        if edges is not None:
+            centre = edges["centre"]
+            await self.move_hover(centre)
+        else:
+            locked = await self.lock(obj, "right")
+            centre = locked[:2] + self.hover_offset  # tool over the object's centre
         point_z = float(np.clip(obj.height_mm / 1000 + 0.02 - TABLE_OFFSET, 0.02, 0.09))
         await fp.move(self.lease, self.arm, [*centre, point_z], self.orient_down, fp.FAST)
         await asyncio.sleep(0.8)
@@ -502,13 +547,27 @@ class Demo:
             await self.after_grab(obj, t0, 0.0)
             return
         g = obj.grip()
-        log(f"getting the {obj.name} from the top: {'wall grip' if obj.hollow else 'edge grip'}, open {g['open']:.2f}, "
+        log(f"getting the {obj.name} from the top: {'wall grip' if g['feature'] == 'left' else 'edge grip'}, open {g['open']:.2f}, "
             f"grasp z {g['grasp_z'] * 1000:.0f} mm")
         fp.OPEN, fp.CLOSE_TARGET, fp.GRASP_SHIFT_Y = g["open"], g["close_to"], g["shift_y"]
         await self.lease.arm(self.arm).set_gripper(g["open"], max_joint_speed=fp.GRIPPER_FAST)
-        locked = await self.lock(obj, g["feature"])
+        edges = self.edges_world(obj, getattr(obj, "sighting_state", None)) if DIRECT_GRASP else None
+        if edges is not None:
+            # Locked on the first sighting: jaws-down straight over the grasp point, then straight down.
+            if g["feature"] == "left":  # fixed jaw inside the hole, next to the left wall
+                grasp_xy = np.array([edges["centre"][0], edges["left_y"] - WALL_INSET_M])
+            else:  # fixed jaw just right of the right edge
+                grasp_xy = np.array([edges["centre"][0], edges["right_y"] - SOLID_EDGE_MARGIN_M])
+            log(f"direct grasp: edges L {edges['left_y'] * 1000:.0f} / R {edges['right_y'] * 1000:.0f} mm "
+                f"(width {edges['width_m'] * 1000:.0f} mm) -> fixed jaw at {np.round(grasp_xy * 1000).astype(int)} mm")
+            locked = await self.move_hover(grasp_xy)
+            locked = grasp_xy if np.linalg.norm(locked - grasp_xy) < FIRST_HOVER_SLACK_M else locked
+            shift = 0.0
+        else:
+            locked = await self.lock(obj, g["feature"])
+            shift = g["shift_y"]
         t_lock = time.perf_counter() - t0
-        await fp.descend(self.lease, self.arm, [locked[0], locked[1] + g["shift_y"], g["grasp_z"]], self.orient_down)
+        await fp.descend(self.lease, self.arm, [locked[0], locked[1] + shift, g["grasp_z"]], self.orient_down)
         if g["feature"] == "left":  # wall grip: a thin wall closes to ~0, so don't call it empty
             await self.lease.arm(self.arm).set_gripper(0.0, max_joint_speed=fp.GRIPPER_FAST)
         else:
@@ -555,15 +614,49 @@ class Demo:
         return None, None
 
     async def drop_on_hand(self, obj: Obj) -> None:
-        """PD-follow the palm from the observe height, then go over it, lower, and let go."""
+        """Drop the held object on the user's hand. With the overhead iPhone calibrated: find the
+        palm there (the held object can't block it), wait until it's still, go over it, let go.
+        Otherwise PD-follow the palm with the wrist camera."""
+        if getattr(self, "phone_h", None) is not None:
+            log("put your hand under the robot (the overhead iPhone is watching)")
+            steady: list[tuple[float, np.ndarray]] = []
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < 60:
+                now = time.perf_counter()
+                xy = self.phone_hand_world()
+                if xy is None:
+                    steady = []
+                    await asyncio.sleep(0.05)
+                    continue
+                steady = [(t, q) for t, q in steady if now - t <= 0.6] + [(now, xy)]
+                if len(steady) >= 5 and now - steady[0][0] >= 0.5 and max(np.linalg.norm(q - xy) for _, q in steady) < 0.02:
+                    drop_xy = np.clip(np.mean([q for _, q in steady], axis=0), [0.13, -0.15], [0.27, 0.15])
+                    log(f"hand still at {np.round(drop_xy * 1000).astype(int)} mm (iPhone): going over it")
+                    await self.stop_idle()
+                    await self.settle()
+                    result = await self.lease.arm(self.arm).move_to_pose(
+                        [float(drop_xy[0]), float(drop_xy[1]), max(DROP_Z, HAND_PLANE_Z + 0.03)], self.orient_down, max_joint_speed=0.6)
+                    if not result.completed:
+                        raise SystemExit(f"couldn't reach over your hand: {result.detail}")
+                    await self.station.arm(self.arm).stop()
+                    await self.lease.arm(self.arm).set_gripper(READY_OPENING, max_joint_speed=fp.GRIPPER_FAST)
+                    log(f"dropped the {obj.name} in your hand")
+                    await asyncio.sleep(0.4)
+                    await self.go_observe()
+                    return
+                await asyncio.sleep(0.03)
+            raise SystemExit("no steady hand within 60 s; still holding it")
         from point_and_pick.joint_stream import JointStream
 
         state = await self.station.arm(self.arm).state()
         joints = list(state.measured_joints[:5])
         setpoint = np.array(state.tool.position[:2])
         steady: list[tuple[float, np.ndarray]] = []
+        phone_steady: list[tuple[float, np.ndarray]] = []
         t0 = time.perf_counter()
+        last_wrist_hand = t0
         drop_xy = None
+        announced = False
         async with JointStream(self.station, self.lease, self.arm, joints, 1.0) as stream:
             while time.perf_counter() - t0 < 60:
                 image = await self.wrist()
@@ -571,9 +664,26 @@ class Demo:
                 now = time.perf_counter()
                 palm, source = await self.find_hand(image)
                 if palm is None:
-                    fp.publish_view(image, status=f"WAITING FOR YOUR HAND (holding {obj.name})")
                     steady = []
+                    # The held object can block the wrist view: let the iPhone (front view) confirm a
+                    # steady hand, and drop at the fixed drop zone in front of the robot.
+                    phone_palm = self.phone_hand()
+                    if phone_palm is not None and now - last_wrist_hand > WRIST_HAND_GRACE_S:
+                        if not announced:
+                            log(f"wrist view blocked; the iPhone sees your hand: hold it at the drop spot "
+                                f"({DROP_ZONE[0] * 100:.0f} cm in front, centred)")
+                            announced = True
+                        phone_steady = [(t, q) for t, q in phone_steady if now - t <= 0.6] + [(now, np.array(phone_palm))]
+                        if len(phone_steady) >= 4 and now - phone_steady[0][0] >= 0.5 and \
+                                max(np.linalg.norm(q - phone_palm) for _, q in phone_steady) < 25:
+                            drop_xy = np.array(DROP_ZONE)
+                            break
+                    else:
+                        phone_steady = []
+                    fp.publish_view(image, status=f"WAITING FOR YOUR HAND (holding {obj.name})"
+                                    + (" - iPhone sees it" if phone_palm is not None else ""))
                     continue
+                last_wrist_hand = now
                 point = fp.table_point(self.calibration, state, palm, HAND_PLANE_Z)
                 if point is None:
                     continue
@@ -612,6 +722,97 @@ class Demo:
         log(f"dropped the {obj.name} in your hand")
         await asyncio.sleep(0.4)
         await self.go_observe()
+
+    def load_phone_calibration(self) -> None:
+        self.phone_h = None
+        if PHONE_CALIBRATION.exists():
+            data = json.loads(PHONE_CALIBRATION.read_text())
+            self.phone_h = np.array(data["homography"], float)
+            log(f"iPhone calibration loaded ({data.get('corners', '?')} corners, {data.get('rms_mm', 0):.1f} mm rms)")
+
+    async def calibrate_phone(self) -> None:
+        """Calibrate the overhead iPhone to the robot with the ChArUco board on the table: the
+        calibrated wrist camera gives the board's pose in the world, the iPhone sees the same
+        corners (unique ids), and a homography maps iPhone pixels to table x, y."""
+        from point_and_pick.charuco_board import BoardFinder, BoardSpec
+        from point_and_pick.station_frames import tool_pose_of
+
+        if getattr(self, "phone", None) is None or self.phone.frame() is None:
+            raise SystemExit("the iPhone isn't streaming: scan the QR code first")
+        finder = BoardFinder(BoardSpec().with_measured_square(BOARD_SQUARE_M))
+        await self.go_observe()
+        await self.stop_idle()
+        await self.settle()
+        world_from_board = None
+        poses = [(OBSERVE, fp.track_orientation(*OBSERVE[:2])),
+                 ((0.18, 0.0, 0.12), fp.track_orientation(0.18, 0.0)),
+                 ((0.20, 0.0, fp.HOVER_Z), self.orient_down)]
+        for position, orientation in poses:  # find a pose where the wrist camera sees the board
+            await fp.move(self.lease, self.arm, list(position), orientation, fp.FAST)
+            await self.settle()
+            image, state, still = await self.wrist_with_state()
+            det = finder.find(image)
+            if det is None or det.corner_count < 6:
+                continue
+            k = np.array(self.calibration.intrinsics.camera_matrix, float)
+            dist = np.array(self.calibration.intrinsics.distortion, float)
+            ok, rvec, tvec = cv2.solvePnP(det.object_points, det.image_points, k, dist)
+            if not ok:
+                continue
+            camera_from_board = np.eye(4)
+            camera_from_board[:3, :3], camera_from_board[:3, 3] = cv2.Rodrigues(rvec)[0], tvec.ravel()
+            world_from_board = np.array(self.calibration.world_from_camera(tool_pose_of(state)), float) @ camera_from_board
+            log(f"wrist camera sees the board ({det.corner_count} corners); board at "
+                f"{np.round(world_from_board[:3, 3] * 1000).astype(int)} mm")
+            break
+        if world_from_board is None:
+            await self.go_observe()
+            raise SystemExit("the wrist camera can't see the ChArUco board: put it on the table in front of the arm")
+        phone_det = None
+        for _ in range(20):
+            phone_img = self.phone.frame()
+            phone_det = finder.find(phone_img) if phone_img is not None else None
+            if phone_det is not None and phone_det.corner_count >= 6:
+                break
+            await asyncio.sleep(0.2)
+        if phone_det is None or phone_det.corner_count < 6:
+            await self.go_observe()
+            raise SystemExit("the iPhone can't see the ChArUco board")
+        obj = np.c_[phone_det.object_points[:, :3], np.ones(len(phone_det.object_points))]
+        world_xy = (world_from_board @ obj.T).T[:, :2]
+        h, inliers = cv2.findHomography(phone_det.image_points.astype(np.float64), world_xy, cv2.RANSAC, 0.005)
+        mapped = cv2.perspectiveTransform(phone_det.image_points.reshape(-1, 1, 2).astype(np.float64), h).reshape(-1, 2)
+        rms_mm = float(np.sqrt(np.mean(np.sum((mapped - world_xy) ** 2, axis=1)))) * 1000
+        PHONE_CALIBRATION.parent.mkdir(parents=True, exist_ok=True)
+        PHONE_CALIBRATION.write_text(json.dumps({"homography": h.tolist(), "corners": int(phone_det.corner_count),
+                                                 "rms_mm": rms_mm, "board_z_m": float(world_from_board[2, 3]),
+                                                 "saved": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=2))
+        self.phone_h = h
+        log(f"iPhone calibrated: {phone_det.corner_count} corners, {rms_mm:.1f} mm rms "
+            f"({int(inliers.sum()) if inliers is not None else '?'} inliers). Don't move the phone now.")
+        await self.go_observe()
+
+    def phone_hand_world(self):
+        """Palm position on the table from the overhead iPhone (None if not calibrated / no hand)."""
+        if getattr(self, "phone_h", None) is None:
+            return None
+        palm = self.phone_hand()
+        if palm is None:
+            return None
+        xy = cv2.perspectiveTransform(np.array([[palm]], np.float64), self.phone_h).reshape(2)
+        return xy
+
+    def phone_hand(self):
+        """Palm pixel in the iPhone frame (MediaPipe works on flat, open palms from the front)."""
+        image = self.phone.frame(1.0) if getattr(self, "phone", None) is not None else None
+        if image is None:
+            return None
+        if not hasattr(self, "phone_hands"):
+            from point_and_pick.hand_detector import HandDetector
+
+            self.phone_hands = HandDetector()
+        hand = self.phone_hands.find(image, time.perf_counter())
+        return None if hand is None else tuple(hand.palm_center_px)
 
     async def settle(self, timeout_s: float = 1.5) -> None:
         """Wait until the joints stop moving (after a stream, before a planned move)."""
@@ -718,6 +919,12 @@ class Demo:
 
 def parse(line: str) -> tuple[str, str]:
     text = line.strip().lower().rstrip("?.!")
+    if len(text) <= 2 and text not in ("hi", "q"):
+        return "", ""  # stray keystrokes
+    found = [(m.start(), m.group(0)) for m in re.finditer(
+        r"give me|hand me|pass me|bring me|get me|pick up|which one is|which is|where is|point (?:at|to)|show me|precise (?:on|off)", text)]
+    if found:
+        text = text[max(found)[0]:]  # the last command in a line garbled by log output
     for lead in ("give me the", "which one is the", "pick up the"):  # "give me thegive me the pole" -> last one
         if text.count(lead) > 1:
             text = text[text.rindex(lead):]
@@ -729,6 +936,10 @@ def parse(line: str) -> tuple[str, str]:
         return "hi", ""
     if text in ("scan", "list", "observe"):
         return text, ""
+    if text in ("calibrate", "calibrate phone", "calibrate camera", "calibrate cameras"):
+        return "calibrate", ""
+    if text in ("precise on", "precise off"):
+        return "precise", text.split()[1]
     m = re.match(r"(?:which one is|which is|where is|where's|point (?:at|to)|show me)\s+(.+)", text)
     if m:
         return "which", m.group(1)
@@ -744,8 +955,11 @@ async def main() -> None:
 
     def read_stdin() -> None:
         for line in sys.stdin:
+            if loop.is_closed():
+                return
             loop.call_soon_threadsafe(queue.put_nowait, line)
-        loop.call_soon_threadsafe(queue.put_nowait, "quit")
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(queue.put_nowait, "quit")
 
     threading.Thread(target=read_stdin, daemon=True).start()
     async with StationClient() as station:
@@ -769,12 +983,13 @@ async def main() -> None:
                     log(f"iPhone feed unavailable: {error}")
                     demo.phone = None
             demo.has_scene_camera = False
+            demo.load_phone_calibration()
             log(f"cameras: wrist{' + iPhone' if demo.has_scene_camera else ' (iPhone not joined yet: scan the QR code)'}")
             preview = await station.arm(arm).preview_pose(list(OBSERVE), fp.track_orientation(*OBSERVE[:2]))
             demo._observe_quat = preview.outcome.pose.quaternion
             await lease.arm(arm).set_gripper(READY_OPENING, max_joint_speed=fp.GRIPPER_FAST)
             agent = asyncio.create_task(demo.scene_agent())
-            print("\nReady. Type: hi | which one is the <object> | give me the <object> | scan | list | observe | quit\n", flush=True)
+            print("\nReady. Type: hi | which one is the <object> | give me the <object> | calibrate | scan | list | observe | quit\n", flush=True)
             await demo.hi()  # the run starts with saying hi
             while True:
                 line = await queue.get()
@@ -790,6 +1005,12 @@ async def main() -> None:
                             await demo.hi()
                         elif command == "observe":
                             await demo.go_observe()
+                        elif command == "calibrate":
+                            await demo.calibrate_phone()
+                        elif command == "precise":
+                            global DIRECT_GRASP
+                            DIRECT_GRASP = arg == "off"
+                            log("grasp mode: " + ("direct from the first sighting" if DIRECT_GRASP else "PD lock at hover"))
                         elif command == "scan":
                             await demo.scan_if_needed(force=True)
                         elif command == "list":
