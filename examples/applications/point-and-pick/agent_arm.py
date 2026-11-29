@@ -1,7 +1,7 @@
 """Run the Point and Pick agent on the arm: type a request, the agent uses the skills.
 
 UNTESTED ON THE ARM. Tools: `locate`, `overview_n_turn` and `track_n_pick`
-(see point_and_pick/skills/motion.py), plus RUA's `observe`, `preview_pose`
+(see point_and_pick/skills/motion.py), plus RUA's `observe`
 and `stop`. Every moving skill runs as a dry run first and needs that plan's
 id to move; moves are capped at 0.5 rad/s; a trip, fault or interruption stops
 the agent. `track_n_pick` stops at the hover pose: grasping isn't built yet.

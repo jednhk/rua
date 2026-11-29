@@ -22,7 +22,6 @@ from point_and_pick.skills.base import Skill, SkillResult
 DEFAULT_ROBOT_TOOLS = frozenset(
     {
         "action_sequence",
-        "preview_pose",
         "move_arms",
         "set_arm_gripper",
         "observe",

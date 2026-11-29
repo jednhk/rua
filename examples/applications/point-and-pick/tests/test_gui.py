@@ -161,7 +161,6 @@ class GuiProfileTests(unittest.TestCase):
             DEFAULT_ROBOT_TOOLS,
             {
                 "action_sequence",
-                "preview_pose",
                 "move_arms",
                 "set_arm_gripper",
                 "observe",

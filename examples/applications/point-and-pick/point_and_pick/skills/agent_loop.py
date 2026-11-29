@@ -6,7 +6,7 @@ adapter, while also supporting OpenAI (`OpenAIRobotTools`) when requested.
 Runs on its own thread or async task so the camera loop never waits for the
 model. Each event (a gesture, or a typed task) becomes a user message with any
 images attached; the model may call Point and Pick skills or direct Hebbian SDK
-tools (`action_sequence`, `preview_pose`, `move_arms`, `set_arm_gripper`,
+tools (`action_sequence`, `move_arms`, `set_arm_gripper`,
 `observe`, `stop`) for up to `max_rounds` rounds, and its final text is the
 reply. Conversation history carries over across events (preserving Gemini
 thought signatures) until `reset()` is called.
@@ -109,13 +109,13 @@ Tool selection & safety rules:
     places an already-held object onto an open palm; `take_from_hand` takes an
     object resting on a cupped palm. Never use raw `move_arms` / `action_sequence`
     toward a person — only use these speed-capped hand-over skills when asked.
-- Direct Hebbian SDK tools (`preview_pose`, `action_sequence`, `move_arms`,
+- Direct Hebbian SDK tools (`action_sequence`, `move_arms`,
   `set_arm_gripper`, `observe`, `stop`):
   - Use these whenever you want direct Cartesian or joint control, custom
     trajectories, gripper opening adjustments (`0` = closed, `1` = open),
-    feasibility checks, or fresh camera/state observations.
-  - Always check new Cartesian poses with `preview_pose` before commanding
-    `move_arms` or `action_sequence`.
+    or fresh camera/state observations.
+  - The station checks every commanded pose (reach, self-collision, table) and
+    refuses unsafe ones: read the result before the next move.
   - Keep speed conservative near contact or the table (at most ~0.5 rad/s / ~28 deg/s).
   - After any motion, check the result (`observe` refreshes state and revisions
     if needed before another direct SDK move).
